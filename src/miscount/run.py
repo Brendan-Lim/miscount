@@ -15,13 +15,16 @@ from .trace import Tracer
 
 def parse(sql: str, dialect: str):
     try:
-        trees = [t for t in sqlglot.parse(sql, read=dialect) if t is not None]
+        trees = [t for t in sqlglot.parse(sql, read=dialect) if t is not None and not isinstance(t, exp.Semicolon)]
         if len(trees) != 1:
             raise Problem(f"Expected one query, found {len(trees)}.")
         if dialect != "duckdb":
             trees = [sqlglot.parse_one(trees[0].sql("duckdb"), read="duckdb")]
+        trees[0].sql("duckdb")  # fails here, not halfway through a check
     except SqlglotError as e:
         raise Problem(f"Could not read the SQL: {str(e).splitlines()[0]}") from e
+    except (AttributeError, TypeError, KeyError, IndexError) as e:  # sqlglot trips over some odd functions
+        raise Problem(f"Could not translate the SQL from {dialect}.") from e
     if not isinstance(trees[0], (exp.Query, exp.Subquery)):
         raise Problem("Miscount only reads SELECT queries.")
     return trees[0]
@@ -65,7 +68,7 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
             "WHERE table_schema = 'main' AND table_name NOT LIKE '__miscount%' ORDER BY ordinal_position").fetchall():
         if column.lower() == "rowid":
             raise Problem(f"{table} has a column called rowid, which Miscount needs for itself. Rename it.")
-        schema.setdefault(table, {})[column] = kind
+        schema.setdefault(table.lower(), {})[column.lower()] = kind  # SQL ignores case, so CustomerID is customerid
     tree = parse(sql, dialect)
     drop_schemas(tree)
     blocks = {c.alias.lower() for c in tree.find_all(exp.CTE)}

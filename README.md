@@ -49,6 +49,8 @@ Everything runs on your computer. The query can read the files in that folder an
 | `✓` | Each row was counted once, and no join dropped any. |
 | `?` | Miscount can't tell, and says why. It does not guess. |
 
+Miscount does not report a dropped row that your query never asked for. With `WHERE payments.method = 'card'`, an order without a payment is not missing. With `<> 'cash'`, it is.
+
 A `✓` is only about repeated and missing rows. It does not mean the filter, the dates or the definition of the number are right.
 
 The exit code is 0 when there is nothing to look at, 1 when there is, and 2 when Miscount could not check everything.
@@ -57,7 +59,7 @@ The exit code is 0 when there is nothing to look at, 1 when there is, and 2 when
 
 `SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, through joins, `WITH` blocks, subqueries, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION ALL` and running totals such as `SUM(x) OVER (...)`. SQL for Spark, Hive, Postgres, BigQuery, Snowflake and others is translated first. Unusual functions may not translate.
 
-Not yet: `ROLLUP`, `CUBE`, `STDDEV` and other statistics, `PIVOT`, recursive queries, and subqueries that run again for each outer row. Miscount answers `?` for these. With `FROM a, b WHERE ...`, it finds repeated rows but cannot name the join.
+Not yet: `ROLLUP`, `CUBE`, `STDDEV`, percentiles and other statistics, `PIVOT`, recursive queries, and subqueries that run again for each outer row. Miscount answers `?` for these. With `FROM a, b WHERE ...`, it finds repeated rows but cannot name the join.
 
 ## How it works
 

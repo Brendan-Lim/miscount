@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import sys
 from pathlib import Path
 
@@ -33,8 +34,14 @@ def show(report: Report) -> str:
             out.append(f"     {HEAD[f.kind]:<15}{amount + '  ' if amount else ''}{f.text}")
         if r.repeated_for:
             row, per = r.repeated_for
-            out.append(f"     If each {row} row should count once, the right total is {num(r.once)}.")
-            out.append(f"     If the value applies to each {per} row, like a price or a fee, {num(r.value)} is right.")
+            if r.total.startswith("COUNT"):
+                out.append(f"     If you are counting {row} rows, the right total is {num(r.once)}.")
+                out.append(f"     If you are counting {per} rows, {num(r.value)} is right.")
+            else:
+                out.append(f"     If each {row} row should count once, the right total is {num(r.once)}.")
+                out.append(f"     If the value applies to each {per} row, like a price or a fee, {num(r.value)} is right.")
+        elif r.once is not None and num(r.once) == num(r.value):
+            out.append("     Counting each row once gives almost the same.")
         elif r.once is not None:
             out.append(f"     Counting each row once gives {num(r.once)}.")
         out.append("")
@@ -50,6 +57,17 @@ def show(report: Report) -> str:
     return "\n".join(out)
 
 
+def read(query: Path) -> str:
+    """SQL Server tools save .sql files as UTF-16, or as UTF-8 with a mark at the start."""
+    raw = query.read_bytes()
+    if raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="miscount", description="Find the rows your SQL total counted twice, or left out.")
     p.add_argument("query", type=Path, help="a file with one SELECT query")
@@ -59,16 +77,21 @@ def main(argv=None) -> int:
                                                        "snowflake... (default: duckdb)")
     a = p.parse_args(argv)
     try:
-        sql = a.query.read_text()
+        sql = read(a.query)
         report = check(sql, a.data or a.query.parent, a.dialect)
     except FileNotFoundError:
         print(f"There is no file called {a.query}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"Could not read {a.query}: {e.strerror}", file=sys.stderr)
         return 2
     except (Problem, ValueError) as e:
         print(e, file=sys.stderr)
         if a.dialect == "duckdb" and str(e).startswith(("Could not read the SQL", "The database could not run")):
             print("If this is Spark, Hive or another kind of SQL, add for example: --dialect spark", file=sys.stderr)
         return 2
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows cannot always print a tick
     print(show(report))
     results = report.results
     if any(r.status == "look" for r in results):

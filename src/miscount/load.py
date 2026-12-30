@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import codecs
 import shutil
 import tempfile
 from pathlib import Path
@@ -9,8 +10,8 @@ from pathlib import Path
 import duckdb
 
 READERS = {
-    ".csv": "read_csv(?, sample_size=-1)",
-    ".tsv": "read_csv(?, sample_size=-1)",
+    ".csv": "read_csv(?, sample_size=-1, encoding='utf-8')",
+    ".tsv": "read_csv(?, sample_size=-1, encoding='utf-8')",
     ".parquet": "read_parquet(?)",
 }
 
@@ -27,7 +28,24 @@ def connect() -> duckdb.DuckDBPyConnection:
     # DuckDB may read its own temp folder even when it is locked, so it must be new and empty.
     private = tempfile.mkdtemp(prefix="miscount-")
     atexit.register(shutil.rmtree, private, ignore_errors=True)
-    return duckdb.connect(config={"autoinstall_known_extensions": "false", "temp_directory": private})
+    con = duckdb.connect(config={"autoinstall_known_extensions": "false", "temp_directory": private})
+    con.execute("SET enable_progress_bar = false")  # it would be mixed into the report
+    return con
+
+
+def encoding(f: Path) -> str:
+    """Excel on Windows often saves CSV files as Latin-1 or UTF-16."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with f.open("rb") as data:
+        if data.read(2) in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            return "utf-16"
+        data.seek(0)
+        try:
+            while part := data.read(1 << 20):
+                decoder.decode(part)
+        except UnicodeDecodeError:
+            return "latin-1"
+    return "utf-8"
 
 
 def load_folder(con, folder: Path) -> list[str]:
@@ -42,6 +60,10 @@ def load_folder(con, folder: Path) -> list[str]:
         name = f.stem.lower()
         if name in names:
             raise Problem(f"{names[name].name} and {f.name} would both be the table {name}. Rename one.")
+        if f.stat().st_size == 0:
+            raise Problem(f"{f.name} is empty.")
+        if f.suffix.lower() != ".parquet":
+            reader = reader.replace("utf-8", encoding(f))
         try:
             con.execute(f"CREATE TABLE {quote(name)} AS SELECT * FROM {reader}", [str(f)])
         except duckdb.Error as e:

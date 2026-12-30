@@ -83,6 +83,11 @@ class Scope:
 ROWID = frozenset([frozenset(["rowid"])])  # the value belongs to this relation's own rows
 
 
+def table(name: str) -> exp.Table:
+    """Not exp.to_table, which reads orders.2024 as the table 2024 in the schema orders."""
+    return exp.Table(this=exp.to_identifier(name, quoted=True))
+
+
 def flat(terms) -> frozenset:
     return frozenset().union(*terms)
 
@@ -204,7 +209,10 @@ class Tracer:
         try:
             return self.con.execute(sql)
         except duckdb.Error as e:
-            raise Problem(f"The database could not run this query: {str(e).splitlines()[0]}") from e
+            text = str(e).splitlines()[0]
+            hint = " A column of numbers may have been read as text, because of a symbol such as $ or a comma, or " \
+                   "because the file has no rows." if "VARCHAR" in text and "No function matches" in text else ""
+            raise Problem(f"The database could not run this query: {text}{hint}") from e
 
     def fresh(self) -> str:
         return f"__miscount_{next(self.count)}"
@@ -241,7 +249,7 @@ class Tracer:
         env = dict(env)
         if with_.args.get("recursive"):
             for cte in with_.expressions:
-                body = exp.select("*").from_(exp.to_table(cte.alias, quoted=True))
+                body = exp.select("*").from_(table(cte.alias))
                 body.set("with_", with_.copy())
                 env[cte.alias] = self.opaque(body, env, cte.alias, "it is a recursive WITH block")
             return env, node
@@ -273,7 +281,7 @@ class Tracer:
         for t in list(node.find_all(exp.Table)):
             if t.name in env and t.name not in inner and not t.db:
                 alias = t.alias or t.name
-                new = exp.to_table(env[t.name].name, quoted=True)
+                new = table(env[t.name].name)
                 new.set("alias", exp.TableAlias(this=exp.to_identifier(alias, quoted=True)))
                 for key in ("joins", "sample", "pivots"):
                     if t.args.get(key):
@@ -345,9 +353,9 @@ class Tracer:
             for pivot in node.args.get("pivots") or []:
                 self.skipped += [(label, a, "it is inside a PIVOT") for a in aggregates(pivot)]
             return Source(alias, None, join)
-        table = exp.to_table(rel.name, quoted=True)
-        table.set("alias", exp.TableAlias(this=exp.to_identifier(alias, quoted=True)))
-        node.replace(table)
+        stored = table(rel.name)
+        stored.set("alias", exp.TableAlias(this=exp.to_identifier(alias, quoted=True)))
+        node.replace(stored)
         return Source(alias, rel, join)
 
     @staticmethod
