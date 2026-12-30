@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -10,9 +11,9 @@ from pathlib import Path
 import duckdb
 
 READERS = {
-    ".csv": "read_csv(?, sample_size=-1, encoding='utf-8')",
-    ".tsv": "read_csv(?, sample_size=-1, encoding='utf-8')",
-    ".parquet": "read_parquet(?)",
+    ".csv": "read_csv(?, sample_size=-1, encoding='utf-8', hive_partitioning=false)",
+    ".tsv": "read_csv(?, sample_size=-1, encoding='utf-8', hive_partitioning=false)",
+    ".parquet": "read_parquet(?, hive_partitioning=false)",
 }
 
 
@@ -28,9 +29,23 @@ def connect() -> duckdb.DuckDBPyConnection:
     # DuckDB may read its own temp folder even when it is locked, so it must be new and empty.
     private = tempfile.mkdtemp(prefix="miscount-")
     atexit.register(shutil.rmtree, private, ignore_errors=True)
-    con = duckdb.connect(config={"autoinstall_known_extensions": "false", "temp_directory": private})
+    con = duckdb.connect(config={
+        "temp_directory": private,
+        "autoinstall_known_extensions": "false",
+        "autoload_known_extensions": "false",
+        "allow_community_extensions": "false",
+        "allow_persistent_secrets": "false",  # passwords the user saved for other DuckDB work
+    })
     con.execute("SET enable_progress_bar = false")  # it would be mixed into the report
+    con.execute("SET TimeZone = 'UTC'")  # or the answer would depend on the computer it runs on
+    # A huge join is written to disk. DuckDB would use up to 90% of the free space.
+    con.execute(f"SET max_temp_directory_size = '{shutil.disk_usage(private).free // 2} bytes'")
     return con
+
+
+def exactly(f: Path) -> str:
+    """DuckDB reads t[1].csv as a pattern that means t1.csv."""
+    return re.sub(r"([*?\[])", r"[\1]", str(f))
 
 
 def encoding(f: Path) -> str:
@@ -65,7 +80,7 @@ def load_folder(con, folder: Path) -> list[str]:
         if f.suffix.lower() != ".parquet":
             reader = reader.replace("utf-8", encoding(f))
         try:
-            con.execute(f"CREATE TABLE {quote(name)} AS SELECT * FROM {reader}", [str(f)])
+            con.execute(f"CREATE TABLE {quote(name)} AS SELECT * FROM {reader}", [exactly(f)])
         except duckdb.Error as e:
             raise Problem(f"Could not read {f.name}: {str(e).splitlines()[0]}") from e
         names[name] = f

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["duckdb>=1.4", "sqlglot>=30"]
+dependencies = ["duckdb>=2.0.1", "sqlglot>=30"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

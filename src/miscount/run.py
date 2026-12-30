@@ -1,6 +1,8 @@
 """From a SQL text and a folder to a list of results."""
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,8 +94,35 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
     return Report([r for _, results in by_scope for r in results] + checker.skipped(), exact_copies(con, used))
 
 
-def check(sql: str, folder: Path, dialect: str = "duckdb") -> Report:
+def check(sql: str, folder: Path, dialect: str = "duckdb", timeout: float | None = None) -> Report:
+    """Runs in a second thread, because DuckDB can miss Ctrl-C and has no time limit of its own."""
     con = connect()
-    load_folder(con, folder)
-    lock(con)
-    return check_loaded(con, sql, dialect)
+    answer: list = []
+
+    def work():
+        try:
+            load_folder(con, folder)
+            lock(con)
+            answer.append(check_loaded(con, sql, dialect))
+        except RecursionError:
+            answer.append(Problem("The query is nested too deeply for Miscount to read."))
+        except BaseException as e:
+            answer.append(e)
+
+    worker = threading.Thread(target=work, daemon=True)
+    end = None if timeout is None else time.monotonic() + timeout
+    worker.start()
+    try:
+        while worker.is_alive() and (end is None or time.monotonic() < end):
+            worker.join(0.1)
+        if worker.is_alive():
+            raise Problem(f"Stopped after {timeout:g} second{'' if timeout == 1 else 's'}. "
+                          "Use --timeout to give it longer.")
+    finally:
+        give_up = time.monotonic() + 5
+        while worker.is_alive() and time.monotonic() < give_up:
+            con.interrupt()
+            worker.join(0.05)
+    if isinstance(answer[0], BaseException):
+        raise answer[0]
+    return answer[0]

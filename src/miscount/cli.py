@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import re
 import sys
 from pathlib import Path
 
@@ -13,6 +14,12 @@ from .run import Report, check
 HEAD = {"twice": "repeated", "merged": "left out", "blank": "left out", "left_out": "left out",
         "empty": "left out",
         "overlap": "groups overlap", "note": "note"}
+
+
+def plain(text) -> str:
+    """Codes in a query or a file could hide lines, or type into the terminal. Print them as \\x1b instead."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]",
+                  lambda c: c[0].encode("unicode_escape", "surrogatepass").decode(), str(text))
 
 
 def show(report: Report) -> str:
@@ -54,7 +61,7 @@ def show(report: Report) -> str:
     out.append(", ".join(x for x in (f"{look} to look at" if look else "", f"{info} to know about" if info else "",
                                      f"{fine} fine" if fine else "",
                                      f"{unsure} I can't tell" if unsure else "") if x))
-    return "\n".join(out)
+    return "\n".join(map(plain, out))
 
 
 def read(query: Path) -> str:
@@ -75,18 +82,23 @@ def main(argv=None) -> int:
                                              "(default: the folder the query is in)")
     p.add_argument("--dialect", default="duckdb", help="the SQL you wrote: spark, hive, postgres, mysql, bigquery, "
                                                        "snowflake... (default: duckdb)")
+    p.add_argument("--timeout", type=float, default=600, metavar="SECONDS",
+                   help="stop if it takes longer than this (default: 600)")
     a = p.parse_args(argv)
     try:
         sql = read(a.query)
-        report = check(sql, a.data or a.query.parent, a.dialect)
+        report = check(sql, a.data or a.query.parent, a.dialect, a.timeout)
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
+        return 130
     except FileNotFoundError:
-        print(f"There is no file called {a.query}", file=sys.stderr)
+        print(f"There is no file called {plain(a.query)}", file=sys.stderr)
         return 2
     except OSError as e:
-        print(f"Could not read {a.query}: {e.strerror}", file=sys.stderr)
+        print(f"Could not read {plain(a.query)}: {e.strerror}", file=sys.stderr)
         return 2
     except (Problem, ValueError) as e:
-        print(e, file=sys.stderr)
+        print(plain(e), file=sys.stderr)
         if a.dialect == "duckdb" and str(e).startswith(("Could not read the SQL", "The database could not run")):
             print("If this is Spark, Hive or another kind of SQL, add for example: --dialect spark", file=sys.stderr)
         return 2
