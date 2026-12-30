@@ -115,6 +115,12 @@ def test_each_part_of_a_difference(shop):
     assert amount(r, "blank") == 170  # orders without a refund vanish: 100 - NULL is NULL
 
 
+def test_one_good_part_does_not_excuse_the_other(shop):
+    # i.price appears once per item, but o.total is repeated for each item
+    r = one(shop, "SELECT SUM(v) FROM (SELECT i.price - o.total v FROM orders o JOIN items i USING (order_id))")
+    assert r.status == "unknown"
+
+
 def test_average(shop):
     r = one(shop, "SELECT AVG(o.total) FROM orders o LEFT JOIN payments p USING (order_id)")
     assert (r.value, r.once) == (74, 67.5)

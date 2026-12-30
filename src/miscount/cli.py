@@ -62,7 +62,7 @@ def main(argv=None) -> int:
         return 2
     except (Problem, ValueError) as e:
         print(e, file=sys.stderr)
-        if a.dialect == "duckdb":
+        if a.dialect == "duckdb" and str(e).startswith(("Could not read the SQL", "The database could not run")):
             print("If this is Spark, Hive or another kind of SQL, add for example: --dialect spark", file=sys.stderr)
         return 2
     print(show(report))

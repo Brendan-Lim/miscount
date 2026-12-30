@@ -1,6 +1,8 @@
 """Load a folder of data files into a private, in-memory database."""
 from __future__ import annotations
 
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -22,11 +24,10 @@ def quote(name: str) -> str:
 
 
 def connect() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(config={
-        "autoinstall_known_extensions": "false",
-        "temp_directory": tempfile.gettempdir(),
-    })
-    return con
+    # DuckDB may read its own temp folder even when it is locked, so it must be new and empty.
+    private = tempfile.mkdtemp(prefix="miscount-")
+    atexit.register(shutil.rmtree, private, ignore_errors=True)
+    return duckdb.connect(config={"autoinstall_known_extensions": "false", "temp_directory": private})
 
 
 def load_folder(con, folder: Path) -> list[str]:

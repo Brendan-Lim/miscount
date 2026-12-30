@@ -28,6 +28,6 @@ def test_the_query_cannot_touch_other_files(tmp_path, capsys):
     q = tmp_path / "q.sql"
     secret = tmp_path / "secret.csv"
     secret.write_text("a\n1\n")
-    q.write_text(f"SELECT SUM(total) FROM orders WHERE total IN (SELECT a FROM read_csv('{secret}'))")
+    q.write_text(f"SELECT SUM(total) FROM orders WHERE total IN (SELECT 1 FROM read_text('{secret}'))")
     assert main([str(q), "--data", str(SHOP)]) == 2
     assert "disabled" in capsys.readouterr().err
