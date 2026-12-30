@@ -194,7 +194,7 @@ def test_ctrl_c_stops_it_and_leaves_nothing_behind(tmp_path):
     code = ("import signal, sys; from miscount.cli import main; "
             "signal.signal(signal.SIGINT, signal.default_int_handler); "  # off when the tests run in the background
             "sys.exit(main())")
-    p = subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "q.sql")], text=True, stderr=subprocess.PIPE,
+    p = subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "q.sql")], encoding="utf-8", stderr=subprocess.PIPE,
                          env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(Path("src").resolve())})
     try:
         time.sleep(3)
@@ -213,7 +213,7 @@ def test_the_answer_does_not_depend_on_the_time_zone(tmp_path):
     folder(tmp_path, w="id,at,v\n1,2024-01-01 23:30:00+00,2\n1,2024-01-02 03:00:00+00,3\n")
     (tmp_path / "q.sql").write_text("SELECT at::DATE, SUM(v), MAX(at) FROM w JOIN u USING (id) GROUP BY 1")
     code = "import sys; from miscount.cli import main; sys.exit(main())"
-    out = {subprocess.run([sys.executable, "-c", code, str(tmp_path / "q.sql")], capture_output=True, text=True,
+    out = {subprocess.run([sys.executable, "-c", code, str(tmp_path / "q.sql")], capture_output=True, encoding="utf-8",
                           env={**os.environ, "TZ": zone, "PYTHONPATH": str(Path("src").resolve())}).stdout
            for zone in ("Asia/Singapore", "America/New_York", "UTC")}
     assert len(out) == 1

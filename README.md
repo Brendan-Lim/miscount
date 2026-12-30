@@ -18,6 +18,7 @@ Miscount follows every row from your data to the total, and shows you the ones a
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat&amp;labelColor=3a3f48" alt="MIT license"></a>
+  <a href="https://github.com/Brendan-Lim/miscount/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Brendan-Lim/miscount/tests.yml?branch=main&amp;style=flat&amp;label=tests&amp;labelColor=3a3f48" alt="Tests on Linux, macOS and Windows"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11+-6b7280?style=flat&amp;labelColor=3a3f48&amp;logo=python&amp;logoColor=white" alt="Python 3.11 or newer"></a>
 </p>
 
@@ -75,6 +76,31 @@ $ miscount examples/shop/revenue_by_month.sql
 ```
 
 </details>
+
+## Then fix the join
+
+Each payment repeats its order. So add the payments up first, and each order meets one row at most:
+
+```sql
+WITH paid AS (
+  SELECT order_id, SUM(amount) AS amount
+  FROM payments
+  GROUP BY order_id
+)
+SELECT SUM(o.total) AS ordered, SUM(p.amount) AS paid
+FROM orders o
+LEFT JOIN paid p ON p.order_id = o.order_id
+```
+
+Which fix is right depends on what you want to add up:
+
+| You want | Write | `SUM(o.total)` |
+|---|---|--:|
+| Every order, paid or not | `LEFT JOIN`, as above | **9,891** |
+| Only the orders that were paid | `JOIN` instead of `LEFT JOIN` | **9,143** |
+| The same, without any payment amounts | `WHERE EXISTS` on `payments`, and no join | **9,143** |
+
+`SUM(DISTINCT o.total)` looks like a shortcut, but it gives 6,848. It also drops orders that happen to cost the same as another one. Miscount flags that too.
 
 ## It happens with real data
 
@@ -169,7 +195,7 @@ It checks `SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, including running totals, `HAV
 
 - **Tried on 4,893 queries other people wrote**, from BIRD, ClinSQL and public GitHub projects about a real online marketplace.
 - **Nothing slipped through.** Duplicating rows in two standard benchmarks changed 576 totals. Miscount flagged every one.
-- **Tested against known answers.** In 2,986 test cases built from Spider and BIRD, two well-known sets of SQL questions, Miscount caught all 855 repeats and raised no false alarms on the other 2,131.
+- **Tested against known answers.** In 2,986 test cases built from Spider and BIRD, two well-known sets of SQL questions, Miscount caught all 855 repeats and raised no false alarms on the other 2,131. It gave no answer in 197 more, where numbers were stored as text. [Run the test yourself](benchmark/).
 - **No guessing.** Use it on SQL written by you or by AI. Miscount follows fixed rules, so the same query on the same data gives the same answer.
 - **Your data stays with you.** The query can only read the files in the folder you choose, and it cannot use the network.
 
