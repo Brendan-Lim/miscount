@@ -1,0 +1,65 @@
+"""miscount report.sql --data folder"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .check import Result, num
+from .load import Problem
+from .run import check
+
+HEAD = {"twice": "counted twice", "merged": "left out", "blank": "left out", "left_out": "left out",
+        "overlap": "groups overlap", "note": "note"}
+
+
+def report(results: list[Result]) -> str:
+    if not results:
+        return "There are no totals in this query, so there is nothing to check."
+    out = []
+    for r in results:
+        where = f"  (in {r.where})" if r.where else ""
+        if r.status == "unknown":
+            out += [f"?  {r.total}{where}", f"     I can't tell: {r.reason}.", ""]
+            continue
+        value = "" if r.value is None else f" = {num(r.value)}"
+        out.append(f"{'!' if r.status == 'look' else '✓'}  {r.total}{value}{where}")
+        if r.status == "ok":
+            out.append("     Nothing counted twice or left out by a join.")
+        for f in r.findings:
+            amount = "" if f.amount is None else num(f.amount)
+            out.append(f"     {HEAD[f.kind]:<15}{amount + '  ' if amount else ''}{f.text}")
+        if r.once is not None:
+            out.append(f"     Counting each row once gives {num(r.once)}.")
+        out.append("")
+    look = sum(r.status == "look" for r in results)
+    unsure = sum(r.status == "unknown" for r in results)
+    fine = len(results) - look - unsure
+    out.append(", ".join(x for x in (f"{look} to look at" if look else "", f"{fine} fine" if fine else "",
+                                     f"{unsure} I can't tell" if unsure else "") if x))
+    return "\n".join(out)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="miscount", description="Find the rows your SQL total counted twice, or left out.")
+    p.add_argument("query", type=Path, help="a file with one SELECT query")
+    p.add_argument("--data", type=Path, help="folder with one CSV, TSV or Parquet file per table "
+                                             "(default: the folder the query is in)")
+    p.add_argument("--dialect", default="duckdb", help="the SQL you wrote: spark, hive, postgres, mysql, bigquery, "
+                                                       "snowflake... (default: duckdb)")
+    a = p.parse_args(argv)
+    try:
+        sql = a.query.read_text()
+        results = check(sql, a.data or a.query.parent, a.dialect)
+    except FileNotFoundError:
+        print(f"There is no file called {a.query}", file=sys.stderr)
+        return 2
+    except (Problem, ValueError) as e:
+        print(e, file=sys.stderr)
+        if a.dialect == "duckdb":
+            print("If this is Spark, Hive or another kind of SQL, add for example: --dialect spark", file=sys.stderr)
+        return 2
+    print(report(results))
+    if any(r.status == "look" for r in results):
+        return 1
+    return 2 if any(r.status == "unknown" for r in results) else 0
