@@ -45,6 +45,7 @@ class Relation:
     ids: dict                # identity column -> label of the rows it identifies
     scope: "Scope | None" = None             # the SELECT that made it, if rows passed through
     inner: dict = field(default_factory=dict)  # identity column -> Rid inside that scope
+    built_on: list = field(default_factory=list)  # the SELECTs with totals that this came from
 
 
 @dataclass
@@ -59,6 +60,14 @@ class Scope:
     select: exp.Select
     sources: list
     label: str  # "" for the main query
+
+    @property
+    def built_on(self) -> list:
+        return [s for x in self.sources if x.relation is not None for s in x.relation.built_on]
+
+    @property
+    def has_totals(self) -> bool:
+        return any(aggregates(e) for e in self.select.expressions)
 
     def relation(self, alias: str) -> Relation | None:
         return next((s.relation for s in self.sources if s.alias == alias), None)
@@ -202,7 +211,7 @@ class Tracer:
 
     def opaque(self, node, env, label, why) -> Relation:
         name = self.fresh()
-        self.run(f"CREATE TEMP TABLE {quote(name)} AS {self.rename(node.copy(), env).sql('duckdb')}")
+        self.run(f"CREATE OR REPLACE TEMP TABLE {quote(name)} AS {self.rename(node.copy(), env).sql('duckdb')}")
         cols = [r[0] for r in self.run(f"DESCRIBE {quote(name)}").fetchall()]
         return Relation(name, label, {c: Unknown(f"{why} ({label})") for c in cols}, {"rowid": label})
 
@@ -233,7 +242,7 @@ class Tracer:
         # Anything still pointing at a WITH block sits in a WHERE, SELECT or HAVING subquery.
         self.rename(select, env)
         scope = Scope(select, sources, label)
-        if any(aggregates(e) for e in select.expressions):
+        if scope.has_totals:
             self.scopes.append(scope)
         return scope
 
@@ -250,8 +259,7 @@ class Tracer:
             extra = node.args.get("pivots") or node.args.get("sample")
         else:
             inner = f"{label} > {alias}" if label else alias
-            outer_names = {s for s in [alias]}
-            if self.is_correlated(node.this, outer_names):
+            if self.is_correlated(node.this):
                 return Source(alias, None, join)
             rel = self.store(node.this, env, inner)
             extra = node.args.get("pivots") or node.args.get("sample")
@@ -263,7 +271,7 @@ class Tracer:
         return Source(alias, rel, join)
 
     @staticmethod
-    def is_correlated(query, _names) -> bool:
+    def is_correlated(query) -> bool:
         known = {t.alias_or_name for t in query.find_all(exp.Table, exp.Subquery, exp.Unnest, exp.Lateral)}
         known |= {c.alias for c in query.find_all(exp.CTE)}
         return any(c.table and c.table not in known for c in query.find_all(exp.Column))
@@ -338,7 +346,7 @@ class Tracer:
                 extra.append(f"{ref} AS {quote(col)}")
         for text in extra:
             body.append("expressions", exp.maybe_parse(text, dialect="duckdb"))
-        self.run(f"CREATE TEMP TABLE {quote(out)} AS {body.sql('duckdb')}")
+        self.run(f"CREATE OR REPLACE TEMP TABLE {quote(out)} AS {body.sql('duckdb')}")
 
         ids = {"rowid": label}
         for rid, col in wanted.items():
@@ -350,21 +358,22 @@ class Tracer:
                     how = "GROUP BY" if grouped else "DISTINCT"
                     why = Unknown(f"{label} merges several {ids[col]} rows into one ({how})")
                     cols = {n: (why if not isinstance(c, Unknown) and col in flat(c) else c) for n, c in cols.items()}
-        return Relation(out, label, cols, ids, scope, {c: r for r, c in wanted.items()})
+        return Relation(out, label, cols, ids, scope, {c: r for r, c in wanted.items()},
+                        came_from(scope))
 
     def finish_whole(self, select, scope, label) -> Relation:
         name = self.fresh()
-        self.run(f"CREATE TEMP TABLE {quote(name)} AS {select.sql('duckdb')}")
+        self.run(f"CREATE OR REPLACE TEMP TABLE {quote(name)} AS {select.sql('duckdb')}")
         cols = {}
         for e in select.expressions:
             summed = bool(aggregates(e)) and select.args.get("distinct") is None and not has_subtotals(select)
             cols[e.alias_or_name] = (ROWID if summed else
                                      Unknown(f"Miscount cannot follow rows through {label}"))
-        return Relation(name, label, cols, {"rowid": label})
+        return Relation(name, label, cols, {"rowid": label}, built_on=came_from(scope))
 
     def store_union(self, node, env, label) -> Relation:
         """Each column is judged on its own: one that cannot be followed does not spoil the rest."""
-        parts, removes = [], None
+        parts, removes, built_on = [], None, []
 
         def visit(n):
             nonlocal removes
@@ -379,17 +388,18 @@ class Tracer:
             if isinstance(n, exp.Subquery) and isinstance(n.this, exp.SetOperation):
                 return exp.Subquery(this=visit(n.this))
             rel = self.store(n, env, label)
+            built_on.extend(rel.built_on)
             parts.append([self.union_column(rel, c, label) for c in rel.cols])
             names = ", ".join(quote(c) for c in rel.cols)
             return exp.maybe_parse(f"SELECT {names} FROM {quote(rel.name)}", dialect="duckdb")
 
         tree = visit(node)
         name = self.fresh()
-        self.run(f"CREATE TEMP TABLE {quote(name)} AS {tree.sql('duckdb')}")
+        self.run(f"CREATE OR REPLACE TEMP TABLE {quote(name)} AS {tree.sql('duckdb')}")
         cols = [r[0] for r in self.run(f"DESCRIBE {quote(name)}").fetchall()]
         return Relation(name, label, {
             c: removes or next((u for u in column if isinstance(u, Unknown)), ROWID)
-            for c, column in zip(cols, zip(*parts))}, {"rowid": label})
+            for c, column in zip(cols, zip(*parts))}, {"rowid": label}, built_on=built_on)
 
     def union_column(self, rel, col, label):
         terms = rel.cols[col]
@@ -405,6 +415,10 @@ class Tracer:
         n, distinct = self.run(f"SELECT count({quote(col)}), count(DISTINCT {quote(col)}) "
                                f"FROM {quote(rel.name)}").fetchone()
         return n == distinct
+
+
+def came_from(scope: Scope) -> list:
+    return scope.built_on + ([scope] if scope.has_totals else [])
 
 
 def plain(node) -> str:

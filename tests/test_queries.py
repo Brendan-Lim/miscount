@@ -1,0 +1,207 @@
+"""One small shop, small enough to check every number by hand."""
+import pytest
+from helpers import amount, database, kinds, run, table
+
+from miscount.load import Problem
+
+SHOP = {
+    # order 1 was paid in two parts, order 3 was never paid, order 4 has no customer
+    "orders": table("order_id customer_id day status total",
+                    (1, 10, "2026-11-01", "paid", 100), (2, 11, "2026-11-20", "paid", 50),
+                    (3, 10, "2026-12-02", "cancelled", 70), (4, None, "2026-12-03", "paid", 50)),
+    "items": table("order_id product price qty", (1, "tea", 40, 1), (1, "mug", 20, 3), (2, "tea", 50, 1),
+                   (3, "mug", 70, 1), (4, "tin", 25, 2)),
+    "payments": table("payment_id order_id amount method", (1, 1, 60, "card"), (2, 1, 40, "card"),
+                      (3, 2, 50, "cash"), (4, 4, 50, "card")),
+    "refunds": table("order_id amount", (1, 10), (1, 5)),
+    "customers": table("customer_id region", (10, "SG"), (11, "MY")),
+    "rates": table("region rate", ("SG", 2), ("MY", 3)),
+}
+
+
+@pytest.fixture
+def shop():
+    return database(SHOP)
+
+
+def one(con, sql, dialect="duckdb"):
+    [r] = run(con, sql, dialect).results
+    return r
+
+
+def test_join_counts_a_row_twice_and_drops_another(shop):
+    r = one(shop, "SELECT SUM(o.total) FROM orders o JOIN payments p ON p.order_id = o.order_id")
+    assert (r.value, r.once, amount(r, "twice"), amount(r, "left_out")) == (300, 200, 100, 70)
+    assert "after JOIN payments" in r.findings[0].text
+
+
+def test_same_join_is_fine_when_the_many_side_is_summed(shop):
+    r = one(shop, "SELECT SUM(i.price * i.qty) FROM orders o JOIN items i ON i.order_id = o.order_id")
+    assert (r.status, r.value) == ("ok", 270)
+
+
+def test_a_price_list_may_repeat(shop):
+    r = one(shop, """SELECT SUM(o.total * r.rate) FROM orders o JOIN customers c ON c.customer_id = o.customer_id
+                     JOIN rates r ON r.region = c.region""")
+    assert "twice" not in kinds(r) and r.value == 490
+
+
+def test_two_equal_values_are_not_the_same_row(shop):
+    r = one(shop, "SELECT SUM(total) FROM orders")  # orders 2 and 4 are both 50
+    assert (r.status, r.value) == ("ok", 270)
+
+
+def test_distinct_is_not_a_fix(shop):
+    r = one(shop, "SELECT SUM(DISTINCT o.total) FROM orders o LEFT JOIN payments p ON p.order_id = o.order_id")
+    assert (r.value, r.once, kinds(r), amount(r, "merged")) == (220, 270, {"merged"}, 50)
+
+
+@pytest.mark.parametrize("sql", [
+    "WITH j AS (SELECT o.* FROM orders o JOIN payments p USING (order_id)) SELECT SUM(total) FROM j",
+    "WITH orders AS (SELECT * FROM orders), j AS (SELECT orders.total t FROM orders JOIN payments USING (order_id)) SELECT SUM(t) FROM j",
+    "SELECT SUM(x.total) FROM (SELECT o.total FROM orders o JOIN payments p ON p.order_id = o.order_id) x",
+    "SELECT SUM(total) FROM (SELECT * FROM (SELECT total, order_id FROM orders) a JOIN payments USING (order_id))",
+    "SELECT SUM(o.total) FROM orders o, payments p WHERE p.order_id = o.order_id",
+    "SELECT SUM(o.total) FROM payments p JOIN orders o ON p.order_id = o.order_id",
+    "SELECT SUM(o.total) FROM sales.orders o JOIN sales.payments p ON p.order_id = o.order_id",
+])
+def test_found_however_the_query_is_written(shop, sql):
+    assert amount(one(shop, sql), "twice") == 100
+
+
+def test_grouping_first_is_the_right_fix(shop):
+    for r in run(shop, """SELECT SUM(o.total), SUM(p.paid) FROM orders o LEFT JOIN
+                          (SELECT order_id, SUM(amount) AS paid FROM payments GROUP BY order_id) p
+                          ON p.order_id = o.order_id""").results:
+        assert r.status == "ok"
+
+
+def test_group_key_keeps_its_rows(shop):
+    # total is a GROUP BY column, so each order is one row again
+    fixed = "WITH g AS (SELECT o.order_id, o.total, SUM(p.amount) a FROM orders o LEFT JOIN payments p " \
+            "ON p.order_id = o.order_id GROUP BY o.order_id, o.total) SELECT SUM(total) FROM g"
+    assert run(shop, fixed).results[-1].status == "ok"
+    wrong = fixed.replace("o.order_id, o.total, SUM", "o.order_id, o.total, p.payment_id, SUM") \
+                 .replace("BY o.order_id, o.total", "BY o.order_id, o.total, p.payment_id")
+    assert amount(run(shop, wrong).results[-1], "twice") == 100
+
+
+def test_select_distinct(shop):
+    fixed = "SELECT SUM(total) FROM (SELECT DISTINCT o.order_id, o.total FROM orders o JOIN items i USING (order_id))"
+    assert one(shop, fixed).status == "ok"
+    merged = "SELECT SUM(total) FROM (SELECT DISTINCT total FROM orders)"  # loses one of the two 50s
+    assert one(shop, merged).status == "unknown"
+
+
+def test_groups(shop):
+    r = one(shop, """SELECT date_trunc('month', CAST(o.day AS DATE)) m, SUM(o.total) FROM orders o
+                     JOIN payments p USING (order_id) GROUP BY 1""")
+    assert amount(r, "twice") == 100
+    assert any("2026-11-01: 100" in f.text for f in r.findings)
+    r = one(shop, "SELECT i.product, SUM(o.total) FROM orders o JOIN items i USING (order_id) GROUP BY i.product")
+    assert (kinds(r), amount(r, "overlap")) == ({"overlap"}, 100)
+
+
+def test_having_only_looks_at_shown_groups(shop):
+    sql = "SELECT o.order_id, SUM(o.total) FROM orders o JOIN payments p USING (order_id) GROUP BY 1 HAVING SUM(o.total) {} 150"
+    assert amount(one(shop, sql.format(">")), "twice") == 100
+    assert "twice" not in kinds(one(shop, sql.format("<")))
+
+
+def test_each_part_of_a_difference(shop):
+    r = one(shop, "SELECT SUM(o.total - COALESCE(r.amount, 0)) FROM orders o LEFT JOIN refunds r USING (order_id)")
+    assert (r.value, r.once, amount(r, "twice")) == (355, 255, 100)
+    r = one(shop, "SELECT SUM(o.total - r.amount) FROM orders o LEFT JOIN refunds r USING (order_id)")
+    assert amount(r, "blank") == 170  # orders without a refund vanish: 100 - NULL is NULL
+
+
+def test_average(shop):
+    r = one(shop, "SELECT AVG(o.total) FROM orders o LEFT JOIN payments p USING (order_id)")
+    assert (r.value, r.once) == (74, 67.5)
+
+
+def test_counts(shop):
+    r = one(shop, "SELECT COUNT(o.order_id) FROM orders o LEFT JOIN payments p USING (order_id)")
+    assert (r.value, r.once) == (5, 4)
+    for sql in ("COUNT(*)", "SUM(CASE WHEN o.status = 'paid' OR 1 = 1 THEN 1 ELSE 0 END)", "COUNT_IF(o.total > 0)"):
+        r = one(shop, f"SELECT {sql} FROM orders o JOIN payments p USING (order_id)")
+        assert (r.status, r.value) == ("info", 4)
+        assert "4 rows from payments, not 3 from orders" in r.findings[0].text
+    assert one(shop, "SELECT COUNT(DISTINCT o.order_id) FROM orders o LEFT JOIN payments p USING (order_id)").status == "ok"
+
+
+def test_filters_are_on_purpose(shop):
+    r = one(shop, "SELECT SUM(total) FROM orders WHERE status <> 'cancelled'")
+    assert r.status == "ok"
+    r = one(shop, "SELECT SUM(o.total) FROM orders o JOIN payments p USING (order_id) WHERE o.status <> 'cancelled'")
+    assert "left_out" not in kinds(r)  # the unpaid order was cancelled anyway
+    r = one(shop, "SELECT SUM(total) FROM orders WHERE order_id NOT IN (SELECT customer_id FROM orders WHERE customer_id IS NULL)")
+    assert kinds(r) == {"empty"}
+
+
+def test_which_side_had_no_match(shop):
+    shop.execute("INSERT INTO payments VALUES (9, 99, 5, 'card')")
+    r = one(shop, "SELECT SUM(p.amount) FROM orders o LEFT JOIN payments p USING (order_id)")
+    assert r.findings[0].text == "1 row from payments has no match in orders"
+
+
+def test_union(shop):
+    r = one(shop, "SELECT SUM(v) FROM (SELECT total v FROM orders UNION ALL SELECT -amount FROM refunds)")
+    assert (r.status, r.value) == ("ok", 255)
+    r = one(shop, "SELECT SUM(v) FROM (SELECT o.total v FROM orders o JOIN payments p USING (order_id) UNION ALL SELECT 1)")
+    assert r.status == "unknown"
+
+
+def test_built_on_a_wrong_total(shop):
+    inner, outer = run(shop, "SELECT SUM(t) FROM (SELECT o.status, SUM(o.total) t FROM orders o "
+                             "JOIN payments p USING (order_id) GROUP BY 1) x").results
+    assert (inner.status, outer.status) == ("look", "info")
+
+
+def test_spark_and_hive(shop):
+    sql = "SELECT date_format(o.day, 'yyyy-MM') m, SUM(o.total) FROM orders o JOIN payments p ON o.order_id = p.order_id GROUP BY date_format(o.day, 'yyyy-MM')"
+    assert amount(one(shop, sql, "spark"), "twice") == 100
+    r = one(shop, "SELECT SUM(o.total) FROM orders o LATERAL VIEW explode(array(1, 2)) t AS n", "hive")
+    assert amount(r, "twice") == 270
+    r = one(shop, "SELECT SUM(o.total) FROM orders o LEFT SEMI JOIN payments p ON o.order_id = p.order_id", "spark")
+    assert (r.status, r.value) == ("ok", 200)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT status, SUM(total) FROM orders GROUP BY ROLLUP (status)",
+    "SELECT STDDEV(total) FROM orders",
+    "SELECT SUM(i.price * p.amount) FROM orders o JOIN items i USING (order_id) JOIN payments p USING (order_id)",
+    "SELECT SUM(s) FROM (SELECT SUM(total) OVER () s FROM orders)",
+    "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT SUM(i) FROM n",
+    "SELECT SUM(total + (SELECT max(amount) FROM payments)) FROM orders",
+])
+def test_says_so_when_unsure(shop, sql):
+    r = one(shop, sql)
+    assert (r.status, bool(r.reason), r.findings) == ("unknown", True, [])
+
+
+def test_window_functions_do_not_get_in_the_way(shop):
+    sql = "WITH r AS (SELECT o.total, ROW_NUMBER() OVER (PARTITION BY o.order_id ORDER BY p.payment_id) n " \
+          "FROM orders o LEFT JOIN payments p USING (order_id)) SELECT SUM(total) FROM r"
+    assert amount(one(shop, sql), "twice") == 100
+    assert one(shop, sql + " WHERE n = 1").status == "ok"
+
+
+def test_exact_copies_in_a_file(shop):
+    assert run(shop, "SELECT SUM(total) FROM orders").notes == []
+    shop.execute("INSERT INTO orders SELECT * FROM orders WHERE order_id = 1")
+    assert run(shop, "SELECT SUM(total) FROM orders").notes == [
+        "orders has 1 row that is an exact copy of another row in the file."]
+
+
+@pytest.mark.parametrize("sql, words", [
+    ("SELECT SUM(total) FROM ordrs", "ordrs"),
+    ("SELECT SUM(totl) FROM orders", "totl"),
+    ("DROP TABLE orders", "only reads SELECT"),
+    ("SELECT 1; SELECT 2", "one query"),
+    ("SELECT SUM(a.total) FROM x.orders a JOIN y.orders b USING (order_id)", "cannot tell their files apart"),
+    ("SELECT SUM(( FROM", "Could not read"),
+])
+def test_clear_problems(shop, sql, words):
+    with pytest.raises(Problem, match=words):
+        run(shop, sql)

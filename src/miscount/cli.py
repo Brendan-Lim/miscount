@@ -5,16 +5,17 @@ import argparse
 import sys
 from pathlib import Path
 
-from .check import Result, num
+from .check import num
 from .load import Problem
-from .run import check
+from .run import Report, check
 
 HEAD = {"twice": "counted twice", "merged": "left out", "blank": "left out", "left_out": "left out",
         "empty": "left out",
         "overlap": "groups overlap", "note": "note"}
 
 
-def report(results: list[Result]) -> str:
+def show(report: Report) -> str:
+    results = report.results
     if not results:
         return "There are no totals in this query, so there is nothing to check."
     out = []
@@ -33,6 +34,8 @@ def report(results: list[Result]) -> str:
         if r.once is not None:
             out.append(f"     Counting each row once gives {num(r.once)}.")
         out.append("")
+    for note in report.notes:
+        out += [f"i  {note}", ""]
     look = sum(r.status == "look" for r in results)
     unsure = sum(r.status == "unknown" for r in results)
     info = sum(r.status == "info" for r in results)
@@ -53,7 +56,7 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     try:
         sql = a.query.read_text()
-        results = check(sql, a.data or a.query.parent, a.dialect)
+        report = check(sql, a.data or a.query.parent, a.dialect)
     except FileNotFoundError:
         print(f"There is no file called {a.query}", file=sys.stderr)
         return 2
@@ -62,7 +65,8 @@ def main(argv=None) -> int:
         if a.dialect == "duckdb":
             print("If this is Spark, Hive or another kind of SQL, add for example: --dialect spark", file=sys.stderr)
         return 2
-    print(report(results))
+    print(show(report))
+    results = report.results
     if any(r.status == "look" for r in results):
         return 1
     return 2 if any(r.status == "unknown" for r in results) else 0

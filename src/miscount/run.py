@@ -1,6 +1,7 @@
 """From a SQL text and a folder to a list of results."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import sqlglot
@@ -8,7 +9,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from .check import Checker, Result
-from .load import Problem, connect, load_folder, lock
+from .load import Problem, connect, load_folder, lock, quote
 from .trace import Tracer
 
 
@@ -39,7 +40,25 @@ def drop_schemas(tree) -> None:
             t.set("catalog", None)
 
 
-def check_loaded(con, sql: str, dialect: str = "duckdb") -> list[Result]:
+@dataclass
+class Report:
+    results: list[Result]
+    notes: list[str]
+
+
+def exact_copies(con, tables) -> list[str]:
+    """A file that holds the same row twice doubles it without any join. It can be real data."""
+    notes = []
+    for t in tables:
+        copies = con.execute(f"SELECT (SELECT count(*) FROM {quote(t)}) - "
+                             f"(SELECT count(*) FROM (SELECT DISTINCT * FROM {quote(t)}))").fetchone()[0]
+        if copies:
+            notes.append(f"{t} has {copies:,} row{'' if copies == 1 else 's'} that "
+                         f"{'is an exact copy' if copies == 1 else 'are exact copies'} of another row in the file.")
+    return notes
+
+
+def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
     schema: dict = {}
     for table, column, kind in con.execute(
             "SELECT table_name, column_name, data_type FROM information_schema.columns "
@@ -49,14 +68,28 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> list[Result]:
         schema.setdefault(table, {})[column] = kind
     tree = parse(sql, dialect)
     drop_schemas(tree)
+    blocks = {c.alias.lower() for c in tree.find_all(exp.CTE)}
+    for t in tree.find_all(exp.Table):
+        if isinstance(t.this, exp.Identifier) and t.name.lower() not in blocks | set(schema):
+            raise Problem(f"The query uses the table {t.name}, but there is no file with that name. "
+                          f"Files found: {', '.join(sorted(schema))}.")
     tracer = Tracer(con, schema)
-    tree = tracer.prepare(tree)
+    tree = original = tracer.prepare(tree)
     tracer.query(tree, {}, "")
     checker = Checker(tracer)
-    return [r for scope in tracer.scopes for r in checker.scope(scope)]
+    by_scope = [(scope, checker.scope(scope)) for scope in tracer.scopes]
+    needs_look = [scope for scope, results in by_scope if any(r.status == "look" for r in results)]
+    for scope, results in by_scope:
+        below = [s.label for s in scope.built_on if any(s is x for x in needs_look)]
+        for r in results:
+            if below and r.status == "ok":
+                r.status = "info"
+                r.add("note", f"This is built on {' and '.join(dict.fromkeys(below))}, where a total needs a look")
+    used = sorted({t.name for t in original.find_all(exp.Table)} & set(schema))
+    return Report([r for _, results in by_scope for r in results], exact_copies(con, used))
 
 
-def check(sql: str, folder: Path, dialect: str = "duckdb") -> list[Result]:
+def check(sql: str, folder: Path, dialect: str = "duckdb") -> Report:
     con = connect()
     load_folder(con, folder)
     lock(con)
