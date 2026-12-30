@@ -88,7 +88,7 @@ The data below is correct. An ordinary join repeats some of its rows, and the to
 - **Hospital:** some patients went into intensive care more than once in the same visit, so their death is counted more than once.
 - **Cancer:** some tumors appear more than once in the mutation list, so they are counted more than once.
 
-It also happens in published answers. [BIRD](https://bird-bench.github.io/) is a well-known test for AI models that write SQL. Its answer for what customer 38508 spent is 68,740, but each purchase is counted 20 times. Counted once, it is **3,437**. Researchers have [found other errors in BIRD](https://arxiv.org/abs/2601.08778) too.
+It also happens in published answers. [BIRD](https://bird-bench.github.io/) is a well-known test for AI models that write SQL. Its original answer for what customer 38508 spent was 68,740, because a join counted each purchase 20 times. Miscount flags that query. BIRD's team has since [corrected it](https://huggingface.co/datasets/birdsql/bird_sql_dev_20251106) by removing the join, which gives **3,437**.
 
 <details>
 <summary>The two queries, and how they were checked</summary>
@@ -116,7 +116,7 @@ These queries were written for this page. Each number was also worked out withou
 
 ## Try it
 
-You need Python 3.11 or newer.
+You need Python 3.11 or newer. Check yours with `python3 --version`. If it is older, install a newer one and use its name in the third line below, such as `python3.12`.
 
 ```
 git clone https://github.com/Brendan-Lim/miscount
