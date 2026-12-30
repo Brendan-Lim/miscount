@@ -1,10 +1,65 @@
-# Miscount
+<div align="center">
 
-Find the rows your SQL total counted twice, or left out.
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/media/hero-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset="docs/media/hero-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp">
+  <img src="docs/media/hero-light.webp" width="100%" alt="Miscount. Find the rows your SQL total counted twice, or left out. Order rows drawn as solid blocks: order 2 is red and has a second copy floating above it, and order 10 is only a dashed outline.">
+</picture>
 
-Joining orders to payments looks harmless. But an order paid in two parts now appears twice, so its value is added twice. An order with no payment disappears. The query still runs, and the total looks believable.
+<br>
 
-Miscount follows every row from your files to the total and measures both:
+**Your query ran. Your total looks believable. Is it right?**<br>
+Miscount follows every row from your data to the total, and shows you the ones a join repeated or dropped.
+
+<br>
+
+[**Try it**](#try-it) &nbsp;·&nbsp; [**See it catch one**](#miscount-names-the-join-that-did-it) &nbsp;·&nbsp; [**How it works**](#how-it-works)
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat&amp;labelColor=3a3f48" alt="MIT license"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11+-6b7280?style=flat&amp;labelColor=3a3f48&amp;logo=python&amp;logoColor=white" alt="Python 3.11 or newer"></a>
+</p>
+
+<sub>Free and open source &nbsp;·&nbsp; Runs on your computer &nbsp;·&nbsp; Spark, Hive, Postgres, BigQuery, Snowflake and more</sub>
+
+</div>
+
+## One order, two payments, double the money
+
+You join `orders` to `payments` and add up the order totals. It looks harmless. But order 2 was paid in two parts, so it now appears twice. Order 10 was never paid, so it disappears.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/media/join-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset="docs/media/join-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/join-dark.webp">
+  <img src="docs/media/join-light.webp" width="100%" alt="Four rows from orders joined to payments. Order 2, worth 108, has two payments of 54, so it appears twice after the join. Order 10, worth 68, has no payment and is gone. In the full example, SUM(total) is 10,777, the repeated rows add 1,634, and each paid order once is 9,143.">
+</picture>
+
+## The report still looks fine
+
+There is no error, and nothing on the chart looks strange. In this example, **1,634 of the 10,777 is money counted a second time**.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/media/report-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset="docs/media/report-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/report-dark.webp">
+  <img src="docs/media/report-light.webp" width="100%" alt="Revenue by month. October 2,589 plus 413 counted a second time, November 3,149 plus 698, December 3,405 plus 523. The report says 10,777. Counting each paid order once gives 9,143.">
+</picture>
+
+## Miscount names the join that did it
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/media/output-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset="docs/media/output-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/output-dark.webp">
+  <img src="docs/media/output-light.webp" width="100%" alt="Miscount in a terminal. SUM(total) = 10,777. Repeated: 1,634, 20 rows from orders are repeated by the join to payments in paid. Left out: 748, 10 rows from orders have no match in payments. If each orders row should count once, the right total is 9,143. If the value applies to each payments row, 10,777 is right.">
+</picture>
+
+It gives you two totals because only you know what a value means. An order's total should count once. A $5 voucher used on two orders is $10.
+
+<details>
+<summary>The same output as text</summary>
 
 ```
 $ miscount examples/shop/revenue_by_month.sql
@@ -12,59 +67,122 @@ $ miscount examples/shop/revenue_by_month.sql
 !  SUM(total) = 10,777
      repeated       1,634  20 rows from orders are repeated by the join to payments in paid
      note           By group: 2026-11-01: 698; 2026-12-01: 523; 2026-10-01: 413
-     left out       10 rows from orders have no match in payments (inside paid)
+     left out       748  10 rows from orders have no match in payments (inside paid)
      If each orders row should count once, the right total is 9,143.
      If the value applies to each payments row, like a price or a fee, 10,777 is right.
 
 1 to look at
 ```
 
-The last two lines are there because Miscount cannot know what a value means. An order's total should count once. A $5 voucher used on two orders is $10.
+</details>
+
+## It happens with real data
+
+The data below is correct. An ordinary join repeats some of its rows, and the total goes wrong:
+
+| Data | The question | After the join | Once each |
+|---|---|--:|--:|
+| **Hospital**<br>[MIMIC-IV demo](https://physionet.org/content/mimic-iv-demo/2.2/) | How many intensive care patients died in hospital? | 20 | **15** |
+| **Cancer**<br>[TCGA](https://gdc.cancer.gov/about-data/publications/mc3-2017) | How many breast tumor samples have a TP53 mutation listed? | 375 | **351** |
+
+- **Hospital:** some patients went into intensive care more than once in the same visit, so their death is counted more than once.
+- **Cancer:** some tumors appear more than once in the mutation list, so they are counted more than once.
+
+It also happens in published answers. [BIRD](https://bird-bench.github.io/) is a well-known test for AI models that write SQL. Its answer for what customer 38508 spent is 68,740, but each purchase is counted 20 times. Counted once, it is **3,437**. Researchers have [found other errors in BIRD](https://arxiv.org/abs/2601.08778) too.
+
+<details>
+<summary>The two queries, and how they were checked</summary>
+
+<br>
+
+```sql
+-- Hospital: 128 hospital visits, 140 intensive care stays
+SELECT SUM(a.hospital_expire_flag) AS deaths
+FROM admissions a
+JOIN icustays i ON i.hadm_id = a.hadm_id
+
+-- Cancer: 351 tumor samples, 375 mutation rows
+SELECT COUNT(e.sample_barcode) AS samples
+FROM expression e
+JOIN mutations m ON m.sample_barcode = e.sample_barcode
+```
+
+These queries were written for this page. Each number was also worked out without Miscount or SQL. With the repeated rows removed, Miscount reports no repeats.
+
+- **Hospital:** the MIMIC-IV demo is an open set of 100 real patients with identifying details removed.
+- **Cancer:** TP53 rows from the public MC3 mutation file, with no quality filter, joined to TCGA breast cancer expression data from [cBioPortal](https://www.cbioportal.org). Of the 24 extra rows, 16 repeat a mutation already listed for that tumor and 8 are a second, different mutation.
+
+</details>
 
 ## Try it
 
 You need Python 3.11 or newer.
 
 ```
+git clone https://github.com/Brendan-Lim/miscount
+cd miscount
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e .
 .venv/bin/miscount examples/shop/revenue_by_month.sql
 ```
 
-For your own query, save each table as a CSV, TSV or Parquet file with the table's name, such as `orders.csv`:
+For your own query, save each table as a CSV, TSV or Parquet file named after the table, such as `orders.csv`:
 
 ```
-miscount report.sql --data folder/with/files
-miscount report.sql --data folder/with/files --dialect spark
+.venv/bin/miscount report.sql --data folder/with/files --dialect spark
 ```
-
-Everything runs on your computer. The query can read the files in that folder and nothing else, and it cannot use the network.
 
 ## What the answers mean
 
 | | |
-|---|---|
+|:-:|---|
 | `!` | Rows were repeated or left out. Check that you meant it. |
 | `i` | Good to know, such as which rows a `COUNT(*)` really counts, or a group that is missing. |
-| `✓` | Each row was counted once, and no join dropped any. |
+| `✓` | No row was repeated, and no join dropped any. |
 | `?` | Miscount can't tell, and says why. It does not guess. |
 
-Miscount does not report a dropped row that your query never asked for. With `WHERE payments.method = 'card'`, an order without a payment is not missing. With `<> 'cash'`, it is.
-
-A `✓` is only about repeated and missing rows. It does not mean the filter, the dates or the definition of the number are right.
-
-The exit code is 0 when there is nothing to look at, 1 when there is, and 2 when Miscount could not check everything.
-
-## What it understands
-
-`SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, through joins, `WITH` blocks, subqueries, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION ALL` and running totals such as `SUM(x) OVER (...)`. SQL for Spark, Hive, Postgres, BigQuery, Snowflake and others is translated first. Unusual functions may not translate.
-
-Not yet: `ROLLUP`, `CUBE`, `STDDEV`, percentiles and other statistics, `PIVOT`, recursive queries, and subqueries that run again for each outer row. Miscount answers `?` for these. With `FROM a, b WHERE ...`, it finds repeated rows but cannot name the join.
+It exits with 0 when there is nothing to look at, 1 when there is, and 2 when it could not check everything, so you can use it in a script.
 
 ## How it works
 
-- `src/miscount/load.py` loads the files into a private in-memory database (DuckDB).
-- `src/miscount/trace.py` gives each row an identity and keeps it through every step.
-- `src/miscount/check.py` looks for identities that appear twice, or not at all.
+**Every row gets an identity, and keeps it all the way to the total.**
 
-Run the tests with `.venv/bin/python -m pytest`. `tests/test_random.py` compares 150 random queries with the same sums done in plain Python.
+```mermaid
+flowchart TD
+    A["Your SQL and data files"] --> B["Give every row an identity"]
+    B --> C["Follow it through joins, WITH blocks and subqueries"]
+    C --> D{"At the total:<br/>how often is it there?"}
+    D -->|Once| E["✓ Fine"]
+    D -->|Twice or more| F["Repeated, and by which join"]
+    D -->|Never| G["Left out, and by which join"]
+    classDef row fill:#f4f5f7,stroke:#8b919b,color:#1c1f24
+    classDef twice fill:#cf141d,stroke:#8a0a10,color:#ffffff
+    classDef gone fill:#f4f5f7,stroke:#5b616b,color:#1c1f24,stroke-dasharray:6 4
+    class A,B,C,D,E row
+    class F twice
+    class G gone
+```
+
+It checks `SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, including running totals, `HAVING` and subqueries. The database work is done by [DuckDB](https://duckdb.org), and [sqlglot](https://github.com/tobymao/sqlglot) translates other kinds of SQL.
+
+## Built to be trusted
+
+- **Tried on 4,893 queries other people wrote**, from BIRD, ClinSQL and public GitHub projects about a real online marketplace.
+- **Nothing slipped through.** Duplicating rows in two standard benchmarks changed 576 totals. Miscount flagged every one.
+- **Your data stays with you.** The query can only read the files in the folder you choose, and it cannot use the network.
+
+**What's next:** `ROLLUP`, `STDDEV` and percentiles, and subqueries that run once per row. Today, Miscount answers `?` for these.
+
+<br>
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/mark-dark.webp">
+  <img src="docs/media/mark-light.webp" width="43" alt="">
+</picture>
+
+<sub>Every row counts. Once.</sub><br>
+<sub>Built by <a href="https://github.com/Brendan-Lim">Brendan Lim</a> &nbsp;·&nbsp; MIT license</sub>
+
+</div>

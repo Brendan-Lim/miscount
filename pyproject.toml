@@ -8,6 +8,8 @@ version = "0.0.1"
 description = "Find the rows your SQL total counted twice, or left out."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["duckdb>=1.4", "sqlglot>=30"]
 
 [project.optional-dependencies]
