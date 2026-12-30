@@ -1,0 +1,23 @@
+name: Idea
+description: A kind of total, file or SQL that Miscount should handle
+labels: [enhancement]
+body:
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+      description: A query you would like to check, and what Miscount says about it now.
+    validations:
+      required: true
+  - type: textarea
+    id: want
+    attributes:
+      label: What you would like it to say
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Helping out
+      options:
+        - label: I would like to work on this myself, once we agree on it

@@ -158,6 +158,8 @@ For your own query, save each table as a CSV, TSV or Parquet file named after th
 .venv/bin/miscount report.sql --data folder/with/files --dialect spark
 ```
 
+Did it catch something? [Give Miscount a star](https://github.com/Brendan-Lim/miscount) so that other people can find it too.
+
 ## What the answers mean
 
 | | |
@@ -200,6 +202,12 @@ It checks `SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, including running totals, `HAV
 - **Your data stays with you.** The query can only read the files in the folder you choose, and it cannot use the network.
 
 **What's next:** `ROLLUP`, `STDDEV` and percentiles, and subqueries that run once per row. Today, Miscount answers `?` for these.
+
+## Help out
+
+- **Star the repo.** It takes a second, and it helps other people find Miscount.
+- **Tell us when it is wrong.** [Open an issue](https://github.com/Brendan-Lim/miscount/issues/new/choose) with the query and a few made-up rows.
+- **Fix something.** Pick an [open issue](https://github.com/Brendan-Lim/miscount/issues) and read the [contributing guide](CONTRIBUTING.md). Most of them need only Python and a little SQL.
 
 <br>
 

@@ -1,0 +1,37 @@
+name: Miscount got it wrong
+description: A wrong total, a warning on a correct query, a problem it missed, or a crash
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for telling us. Please use made-up data only, never real customer, patient or company data.
+  - type: textarea
+    id: query
+    attributes:
+      label: The query
+      description: The smallest one that still shows the problem.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: A few rows of data
+      description: Made-up rows for each table, as CSV. Three or four rows are often enough.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: said
+    attributes:
+      label: What you ran, and what Miscount said
+      description: Include the whole command, with the --dialect if you used one.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and why
+    validations:
+      required: true
