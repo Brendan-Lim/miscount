@@ -1,8 +1,24 @@
+from importlib.metadata import version
 from pathlib import Path
+
+import pytest
 
 from miscount.cli import main
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
+
+def test_version_without_query(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == f"miscount {version('miscount')}\n"
+
+
+def test_no_arguments_shows_usage(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main([])
+    assert exc.value.code == 2
+    assert "usage: miscount" in capsys.readouterr().err
 
 
 def test_example(capsys):

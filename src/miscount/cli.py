@@ -5,6 +5,7 @@ import argparse
 import codecs
 import re
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from .check import num
@@ -83,6 +84,7 @@ def seconds(text: str) -> float:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="miscount", description="Find the rows your SQL total counted twice, or left out.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {version('miscount')}")
     p.add_argument("query", type=Path, help="a file with one SELECT query")
     p.add_argument("--data", type=Path, help="folder with one CSV, TSV or Parquet file per table "
                                              "(default: the folder the query is in)")
