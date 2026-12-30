@@ -5,15 +5,15 @@ from dataclasses import dataclass, field
 
 from sqlglot import exp
 
-from .load import Problem, quote
-from .trace import Rid, Scope, Tracer, Unknown, aggregates, own, plain, value_parts
+from .load import quote
+from .trace import Rid, Scope, Tracer, Unknown, aggregates, flat, has_subtotals, plain
 
 UNAFFECTED = (exp.Min, exp.Max, exp.AnyValue)  # repeating a row does not change these
 
 
 @dataclass
 class Finding:
-    kind: str      # "twice", "overlap", "merged", "blank", "left_out" or "note"
+    kind: str      # "twice", "overlap", "merged", "blank", "left_out", "empty" or "note"
     text: str
     amount: float | None = None
 
@@ -23,7 +23,7 @@ class Result:
     total: str                 # the total as written, such as SUM(o.total)
     where: str                 # the WITH block or subquery it is in, or ""
     value: float | None = None
-    status: str = "ok"         # "ok", "look" or "unknown"
+    status: str = "ok"         # "ok", "look", "info" or "unknown"
     reason: str = ""           # why the status is "unknown"
     findings: list = field(default_factory=list)
     once: float | None = None  # the value if every row counted once
@@ -38,8 +38,8 @@ class Result:
 class Item:
     """One piece of an aggregate: in SUM(a - b), a and b are checked separately."""
     value: str          # SQL for the value of one row
-    ids: tuple
-    mixed: bool
+    ids: tuple          # every identity the value depends on
+    terms: frozenset    # the same identities, grouped (see trace.py)
     node: exp.Expression
 
 
@@ -63,10 +63,6 @@ def terms(node, sign=1):
     if isinstance(node, exp.Sub):
         return terms(node.this, sign) + terms(node.expression, -sign)
     return [(sign, node)]
-
-
-def has_condition(node) -> bool:
-    return any(True for _ in node.find_all(exp.Case, exp.If, exp.Filter))
 
 
 class Checker:
@@ -120,8 +116,7 @@ class Checker:
 
     def aggregate(self, scope: Scope, agg, text: str) -> Result:
         res = Result(text, scope.label)
-        group = scope.select.args.get("group")
-        if group is not None and any(group.args.get(k) for k in ("rollup", "cube", "grouping_sets")):
+        if has_subtotals(scope.select):
             return self.unknown(res, "it uses ROLLUP, CUBE or GROUPING SETS")
         cond, inner = None, agg
         if isinstance(agg, exp.Filter):
@@ -141,13 +136,17 @@ class Checker:
         elif isinstance(inner, exp.Count) and inner.expressions:
             return self.unknown(res, "it counts several columns at once")
 
-        if isinstance(inner, exp.Count) and (arg is None or isinstance(arg, (exp.Star, exp.Literal))):
-            return self.count_star(scope, res, cond)
-        if arg.find(exp.Query, exp.Subquery):
-            return self.unknown(res, "it uses a subquery as a value")
-
         def guarded(node_sql):
             return f"CASE WHEN {cond.sql('duckdb')} THEN {node_sql} END" if cond is not None else node_sql
+
+        if isinstance(inner, exp.Count) and (arg is None or isinstance(arg, (exp.Star, exp.Literal))):
+            return self.counting(scope, res, guarded("1"))
+        if arg.find(exp.Query, exp.Subquery):
+            return self.unknown(res, "it uses a subquery as a value")
+        if isinstance(inner, exp.CountIf):
+            return self.counting(scope, res, guarded(f"CASE WHEN {arg.sql('duckdb')} THEN 1 END"))
+        if isinstance(inner, exp.Sum) and not distinct and self.t.origin(scope, arg) == frozenset():
+            return self.counting(scope, res, guarded(arg.sql("duckdb")))  # SUM(CASE WHEN ... THEN 1 ELSE 0 END)
 
         items = []
         split = isinstance(inner, exp.Sum) and not distinct
@@ -158,25 +157,14 @@ class Checker:
             got = self.t.origin(scope, node)
             if isinstance(got, Unknown):
                 return self.unknown(res, got.reason)
-            ids, mixed = got
-            if not ids or isinstance(inner, exp.CountIf):
-                # SUM(CASE WHEN o.status = 'paid' THEN 1 END) counts orders: use the condition's rows
-                found = {self.t.origin(scope, c) for c in own(node, exp.Column)}
-                bad = next((f for f in found if isinstance(f, Unknown)), None)
-                if bad or not found:
-                    return self.unknown(res, bad.reason if bad else "it does not use a column")
-                ids = frozenset().union(*(f[0] for f in found))
-                mixed = len(ids) > 1
-            if not ids:
+            if not got:
                 return self.unknown(res, "it does not use a column from your files")
             sql = node.sql("duckdb")
-            if isinstance(inner, exp.CountIf):
-                sql = f"CASE WHEN {sql} THEN 1 END"
-            elif isinstance(inner, exp.Count) and not distinct:
+            if isinstance(inner, exp.Count) and not distinct:
                 sql = f"CASE WHEN {sql} IS NOT NULL THEN 1 END"
             elif sign < 0:
                 sql = f"-({sql})"
-            items.append(Item(sql, tuple(sorted(ids, key=lambda r: (r.alias, r.column))), mixed, node))
+            items.append(Item(sql, tuple(sorted(flat(got), key=lambda r: (r.alias, r.column))), got, node))
 
         values, rid_cols = {}, {}
         for item in items:
@@ -208,10 +196,10 @@ class Checker:
 
         good = res.value
         for i, item in enumerate(items):
-            chosen = self.identity(f, f"v{i}", keys, [rid_cols[r] for r in item.ids], item)
+            chosen = self.identity(f, f"v{i}", keys, [frozenset(rid_cols[r] for r in t) for t in item.terms])
             if chosen is None:
                 labels = " and ".join(sorted({scope.label_of(r) for r in item.ids}))
-                return self.unknown(res, f"rows from {labels} both repeat here, so Miscount cannot tell which is right")
+                return self.unknown(res, f"rows from {labels} repeat in different ways here")
             rid = item.ids[[rid_cols[r] for r in item.ids].index(chosen[0])]
             name = plain(item.node) if many else ""
             if distinct:
@@ -236,22 +224,24 @@ class Checker:
 
     # -- counted twice --------------------------------------------------------------
 
-    def identity(self, f, v, keys, cols, item):
-        """Which identity should appear once? None when that is a judgement call."""
+    def identity(self, f, v, keys, terms):
+        """The identity that should appear once per group. None when that is a judgement call."""
+        cols = sorted(flat(terms))
+        if len(cols) == 1:
+            return cols
         used = f"FROM {f} WHERE {v} IS NOT NULL AND {v} <> 0"
 
         def repeats(ids):
             by = ", ".join(keys + ids)
-            return self.one(f"SELECT count(*) FROM (SELECT 1 {used} GROUP BY {by} HAVING count(*) > 1)")[0] > 0
+            some = " OR ".join(f"{c} IS NOT NULL" for c in ids)
+            return self.one(f"SELECT count(*) FROM (SELECT 1 {used} AND ({some}) GROUP BY {by} "
+                            "HAVING count(*) > 1)")[0] > 0
 
-        if len(cols) == 1:
-            return cols
         once = [c for c in cols if not repeats([c])]
-        if len(once) == len(cols) or (once and not item.mixed):
-            return once[:1] if once else None
-        if repeats(cols):  # the very same combination was added more than once
-            return cols
-        return None
+        if all(set(term) & set(once) for term in terms):
+            # Prefer the row that is always there: with a LEFT JOIN the other side can be blank.
+            return [min(once, key=lambda c: self.one(f"SELECT count(*) {used} AND {c} IS NULL")[0])]
+        return cols if repeats(cols) else None
 
     def repeats(self, res, scope, f, v, keys, ids, rid, inner, name):
         """Report repeats. Returns the surplus (for AVG: the corrected average), or None if unsure."""
@@ -319,7 +309,7 @@ class Checker:
         n, lost = self.one(f"SELECT count(*), sum(w) FROM (SELECT {by}, any_value(w{i}) w FROM {f} "
                            f"GROUP BY {by} HAVING count(v{i}) = 0 AND any_value(w{i}) <> 0)")
         if n:
-            res.add("blank", f"{name}: {rows(n, label)} are skipped because another part of the sum is blank", lost)
+            res.add("blank", f"{name}: {rows(n, label)} skipped because another part of the sum is blank", lost)
 
     # -- left out ---------------------------------------------------------------------
 
@@ -424,7 +414,9 @@ class Checker:
         first = self.one(f"SELECT count(*) FROM {steps[0][1]}")[0]
         kept = self.one(f"SELECT count(DISTINCT {ids[0]}) FROM {f}")[0]
         filtered = (everything - first) + max(eligible - kept, 0)
-        if filtered:
+        if filtered and not kept:
+            res.add("empty", f"{prefix}Your filters remove every {label} row")
+        elif filtered:
             res.add("note", f"{prefix}Your filters leave out {rows(filtered, label)}")
 
     def earlier(self, res, scope, rid, prefix, distinct):
@@ -443,24 +435,26 @@ class Checker:
 
     # -- COUNT(*) -----------------------------------------------------------------------
 
-    def count_star(self, scope, res, cond) -> Result:
+    def counting(self, scope, res, value) -> Result:
+        """COUNT(*) and friends count joined rows. Say which rows those are; do not call it wrong."""
         rids = [Rid(s.alias, c) for s in scope.sources if s.relation is not None and
                 (s.join is None or s.join.kind not in ("SEMI", "ANTI"))
                 for c in s.relation.ids if c == "rowid" or not s.relation.inner]
         if not rids:
             return self.unknown(res, "it does not count rows from your files")
-        one = "1" if cond is None else f"CASE WHEN {cond.sql('duckdb')} THEN 1 END"
-        values = {f"r{i}": f"{quote(r.alias)}.{quote(r.column)}" for i, r in enumerate(rids)}
-        f, _ = self.frame(scope, {**values, "v0": one})
+        names = {f"r{i}": f"{quote(r.alias)}.{quote(r.column)}" for i, r in enumerate(rids)}
+        f, _ = self.frame(scope, {**names, "v0": value})
         f = quote(f)
-        res.value = self.one(f"SELECT count(v0) FROM {f}")[0]
-        counts = [self.one(f"SELECT count(r{i}), count(DISTINCT r{i}) FROM {f} WHERE v0 = 1") for i in range(len(rids))]
-        single = [scope.label_of(r) for r, (n, d) in zip(rids, counts) if n == d and n == res.value]
-        repeated = [(scope.label_of(r), d) for r, (n, d) in zip(rids, counts) if n > d]
+        res.value, n = self.one(f"SELECT sum(v0), count(*) FILTER (v0 <> 0) FROM {f}")
+        counts = [self.one(f"SELECT count(r{i}), count(DISTINCT r{i}) FROM {f} WHERE v0 <> 0")
+                  for i in range(len(rids))]
+        single = [scope.label_of(r) for r, (some, d) in zip(rids, counts) if some == d == n]
+        repeated = [(scope.label_of(r), d) for r, (some, d) in zip(rids, counts) if some > d]
         if repeated:
             what = f"{single[0]} rows" if single else "joined rows"
-            others = ", ".join(f"{d:,} {label}" for label, d in repeated)
-            res.add("note", f"This counts {what} ({res.value:,}), not {others}")
+            others = " or ".join(f"{d:,} {label}" for label, d in repeated)
+            res.add("note", f"This counts {n:,} {what}, not {others}")
+            res.status = "info"
         return res
 
 
@@ -479,6 +473,3 @@ def show(x) -> str:
         return "(blank)"
     text = str(x)
     return text.removesuffix(" 00:00:00")
-
-
-__all__ = ["Checker", "Finding", "Result", "Problem", "num", "value_parts", "has_condition"]

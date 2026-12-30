@@ -7,8 +7,11 @@ through WITH blocks, subqueries and joins. That is what this file does.
 
 - A `Relation` is a table, or the stored result of a WITH block or subquery.
 - An identity (`Rid`) is a column that says which source row a row came from.
-- `Trace.cols` maps each output column to the identities its value came from,
-  or to an `Unknown` with the reason why it cannot be followed.
+- `Relation.cols` maps each column to its terms, or to an `Unknown` with the reason
+  why it cannot be followed. A term is a set of identities that multiply each other:
+  `price * qty - refund` has the terms {items} and {refunds}, and `qty * products.price`
+  has the one term {items, products}. A term is counted right when at least one of its
+  identities appears once: a price list may repeat, the items may not.
 """
 from __future__ import annotations
 
@@ -38,9 +41,8 @@ class Unknown:
 class Relation:
     name: str                # physical table
     label: str               # what the user calls it
-    cols: dict               # output column -> frozenset of identity columns, or Unknown
+    cols: dict               # output column -> set of terms (sets of identity columns), or Unknown
     ids: dict                # identity column -> label of the rows it identifies
-    mixed: set = field(default_factory=set)  # columns whose identities were added together
     scope: "Scope | None" = None             # the SELECT that made it, if rows passed through
     inner: dict = field(default_factory=dict)  # identity column -> Rid inside that scope
 
@@ -66,6 +68,13 @@ class Scope:
 
     def label_of(self, rid: Rid) -> str:
         return self.relation(rid.alias).ids[rid.column]
+
+
+ROWID = frozenset([frozenset(["rowid"])])  # the value belongs to this relation's own rows
+
+
+def flat(terms) -> frozenset:
+    return frozenset().union(*terms)
 
 
 def own(node, *types):
@@ -100,6 +109,13 @@ def aggregates(node):
     return out
 
 
+def has_subtotals(select) -> bool:
+    """GROUP BY ROLLUP, CUBE or GROUPING SETS: every row is in several groups on purpose."""
+    group = select.args.get("group")
+    return group is not None and (group.find(exp.Rollup, exp.Cube, exp.GroupingSets) is not None or
+                                  any(group.args.get(k) for k in ("rollup", "cube", "grouping_sets")))
+
+
 def value_parts(node):
     """The parts of an expression that supply its value (a CASE condition does not)."""
     if isinstance(node, exp.Case):
@@ -120,8 +136,7 @@ class Tracer:
         self.base = {}
         self.scopes: list[Scope] = []  # every SELECT with a total in it, inner ones first
         for table, columns in schema.items():
-            rid = frozenset(["rowid"])
-            self.base[table] = Relation(table, table, {c: rid for c in columns}, {"rowid": table})
+            self.base[table] = Relation(table, table, {c: ROWID for c in columns}, {"rowid": table})
 
     # -- plumbing ---------------------------------------------------------------
 
@@ -256,11 +271,7 @@ class Tracer:
     # -- where a value comes from -----------------------------------------------
 
     def origin(self, scope: Scope, node):
-        """(identities, mixed) for a value, or Unknown.
-
-        `mixed` is False when several identities only multiply or divide each other, as in
-        quantity * price. There, one repeated side is normal. In a sum of both it is not.
-        """
+        """The terms of a value (see the top of this file), or Unknown."""
         if isinstance(node, exp.Column):
             rel = scope.relation(node.table)
             if rel is None:
@@ -270,21 +281,21 @@ class Tracer:
                 return Unknown(f"{plain(node)} could not be followed")
             if isinstance(got, Unknown):
                 return got
-            return frozenset(Rid(node.table, c) for c in got), node.name in rel.mixed
+            return frozenset(frozenset(Rid(node.table, c) for c in term) for term in got)
         if isinstance(node, (exp.Query, exp.Subquery)):
             return Unknown("it uses a subquery as a value")
         if isinstance(node, exp.Window):
             return Unknown("it uses a window function")
-        ids, mixed, sides = frozenset(), False, 0
+        sides = []
         for part in value_parts(node):
             got = self.origin(scope, part)
             if isinstance(got, Unknown):
                 return got
-            sides += bool(got[0])
-            ids |= got[0]
-            mixed |= got[1]
-        product = isinstance(node, (exp.Mul, exp.Div))
-        return ids, mixed or (sides > 1 and len(ids) > 1 and not product)
+            if got:
+                sides.append(got)
+        if isinstance(node, (exp.Mul, exp.Div)) and len(sides) == 2:
+            return frozenset(a | b for a in sides[0] for b in sides[1])
+        return frozenset().union(*sides)
 
     # -- storing results with identities ----------------------------------------
 
@@ -294,27 +305,24 @@ class Tracer:
         group = select.args.get("group")
         grouped = group is not None or any(aggregates(e) for e in select.expressions)
         distinct = select.args.get("distinct")
-        special = (group is not None and any(group.args.get(k) for k in ("rollup", "cube", "grouping_sets")))
-        if special or (distinct is not None and (distinct.args.get("on") or grouped or select.args.get("limit"))):
+        if has_subtotals(select) or (distinct is not None and (distinct.args.get("on") or grouped or select.args.get("limit"))):
             return self.finish_whole(select, scope, label)
 
         keyed = grouped or distinct is not None  # several rows become one
         wanted: dict[Rid, str] = {}
-        cols, mixed = {}, set()
+        cols = {}
         for e in select.expressions:
             name = e.alias_or_name
             if grouped and aggregates(e):
-                cols[name] = frozenset(["rowid"])
+                cols[name] = ROWID
                 continue
             got = self.origin(scope, e)
             if isinstance(got, Unknown):
                 cols[name] = got
                 continue
-            for rid in got[0]:
+            for rid in sorted(flat(got), key=str):
                 wanted.setdefault(rid, f"__rid_{len(wanted)}")
-            cols[name] = frozenset(wanted[r] for r in got[0])
-            if got[1]:
-                mixed.add(name)
+            cols[name] = frozenset(frozenset(wanted[r] for r in term) for term in got)
 
         out = self.fresh()
         body = select.copy()
@@ -341,45 +349,37 @@ class Tracer:
                 if merged is not None and merged > 1:
                     how = "GROUP BY" if grouped else "DISTINCT"
                     why = Unknown(f"{label} merges several {ids[col]} rows into one ({how})")
-                    cols = {n: (why if not isinstance(c, Unknown) and col in c else c) for n, c in cols.items()}
-        return Relation(out, label, cols, ids, mixed, scope, {c: r for r, c in wanted.items()})
+                    cols = {n: (why if not isinstance(c, Unknown) and col in flat(c) else c) for n, c in cols.items()}
+        return Relation(out, label, cols, ids, scope, {c: r for r, c in wanted.items()})
 
     def finish_whole(self, select, scope, label) -> Relation:
         name = self.fresh()
         self.run(f"CREATE TEMP TABLE {quote(name)} AS {select.sql('duckdb')}")
         cols = {}
         for e in select.expressions:
-            summed = bool(aggregates(e)) and select.args.get("distinct") is None \
-                and not own(select.args["group"], exp.Rollup, exp.Cube, exp.GroupingSets)
-            cols[e.alias_or_name] = (frozenset(["rowid"]) if summed else
+            summed = bool(aggregates(e)) and select.args.get("distinct") is None and not has_subtotals(select)
+            cols[e.alias_or_name] = (ROWID if summed else
                                      Unknown(f"Miscount cannot follow rows through {label}"))
         return Relation(name, label, cols, {"rowid": label})
 
     def store_union(self, node, env, label) -> Relation:
-        parts, trouble = [], None
+        """Each column is judged on its own: one that cannot be followed does not spoil the rest."""
+        parts, removes = [], None
 
         def visit(n):
-            nonlocal trouble
+            nonlocal removes
             if isinstance(n, exp.SetOperation) and not (n.args.get("with_") or n.args.get("with")):
                 left, right = visit(n.this), visit(n.expression)
                 new = n.copy()
                 new.set("this", left)
                 new.set("expression", right)
                 if not (isinstance(n, exp.Union) and not n.args.get("distinct")):
-                    word = n.key.upper()
-                    trouble = trouble or Unknown(f"{label} removes matching rows ({word})")
+                    removes = Unknown(f"{label} removes matching rows ({n.key.upper()})")
                 return new
             if isinstance(n, exp.Subquery) and isinstance(n.this, exp.SetOperation):
                 return exp.Subquery(this=visit(n.this))
             rel = self.store(n, env, label)
-            parts.append(rel)
-            for col in {c for v in rel.cols.values() if not isinstance(v, Unknown) for c in v} - {"rowid"}:
-                rows, distinct = self.run(f"SELECT count({quote(col)}), count(DISTINCT {quote(col)}) "
-                                          f"FROM {quote(rel.name)}").fetchone()
-                if rows > distinct:
-                    trouble = trouble or Unknown(f"{label} already repeats {rel.ids[col]} rows before its UNION")
-            unknown = next((v for v in rel.cols.values() if isinstance(v, Unknown)), None)
-            trouble = trouble or unknown
+            parts.append([self.union_column(rel, c, label) for c in rel.cols])
             names = ", ".join(quote(c) for c in rel.cols)
             return exp.maybe_parse(f"SELECT {names} FROM {quote(rel.name)}", dialect="duckdb")
 
@@ -387,7 +387,24 @@ class Tracer:
         name = self.fresh()
         self.run(f"CREATE TEMP TABLE {quote(name)} AS {tree.sql('duckdb')}")
         cols = [r[0] for r in self.run(f"DESCRIBE {quote(name)}").fetchall()]
-        return Relation(name, label, {c: trouble or frozenset(["rowid"]) for c in cols}, {"rowid": label})
+        return Relation(name, label, {
+            c: removes or next((u for u in column if isinstance(u, Unknown)), ROWID)
+            for c, column in zip(cols, zip(*parts))}, {"rowid": label})
+
+    def union_column(self, rel, col, label):
+        terms = rel.cols[col]
+        if isinstance(terms, Unknown):
+            return terms
+        for term in terms:
+            if "rowid" not in term and not any(self.appears_once(rel, c) for c in term):
+                what = " and ".join(sorted({rel.ids[c] for c in term}))
+                return Unknown(f"{label} already repeats {what} rows before its UNION")
+        return ROWID
+
+    def appears_once(self, rel, col) -> bool:
+        n, distinct = self.run(f"SELECT count({quote(col)}), count(DISTINCT {quote(col)}) "
+                               f"FROM {quote(rel.name)}").fetchone()
+        return n == distinct
 
 
 def plain(node) -> str:

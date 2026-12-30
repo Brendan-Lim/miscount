@@ -10,6 +10,7 @@ from .load import Problem
 from .run import check
 
 HEAD = {"twice": "counted twice", "merged": "left out", "blank": "left out", "left_out": "left out",
+        "empty": "left out",
         "overlap": "groups overlap", "note": "note"}
 
 
@@ -23,7 +24,7 @@ def report(results: list[Result]) -> str:
             out += [f"?  {r.total}{where}", f"     I can't tell: {r.reason}.", ""]
             continue
         value = "" if r.value is None else f" = {num(r.value)}"
-        out.append(f"{'!' if r.status == 'look' else '✓'}  {r.total}{value}{where}")
+        out.append(f"{ {'look': '!', 'info': 'i'}.get(r.status, '✓')}  {r.total}{value}{where}")
         if r.status == "ok":
             out.append("     Nothing counted twice or left out by a join.")
         for f in r.findings:
@@ -34,8 +35,10 @@ def report(results: list[Result]) -> str:
         out.append("")
     look = sum(r.status == "look" for r in results)
     unsure = sum(r.status == "unknown" for r in results)
-    fine = len(results) - look - unsure
-    out.append(", ".join(x for x in (f"{look} to look at" if look else "", f"{fine} fine" if fine else "",
+    info = sum(r.status == "info" for r in results)
+    fine = len(results) - look - unsure - info
+    out.append(", ".join(x for x in (f"{look} to look at" if look else "", f"{info} to know about" if info else "",
+                                     f"{fine} fine" if fine else "",
                                      f"{unsure} I can't tell" if unsure else "") if x))
     return "\n".join(out)
 
