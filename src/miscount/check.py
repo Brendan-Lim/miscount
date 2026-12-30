@@ -300,7 +300,7 @@ class Checker:
             return self.aggregate(scope, agg, text, by, shown_only, whole=True)
 
         if isinstance(inner, exp.Avg):
-            res.value = self.one(f"SELECT avg(v0) FROM {f}")[0]
+            res.value = self.one(f"SELECT avg({'DISTINCT ' if distinct else ''}v0) FROM {f}")[0]
         elif distinct:
             fn = "count" if isinstance(inner, exp.Count) else "sum"
             by = f" GROUP BY {', '.join(keys)}" if keys else ""
@@ -455,6 +455,12 @@ class Checker:
             return res.value
         by = ", ".join(keys + ids)
         by_group = ", ".join(keys) or "()"
+        if isinstance(inner, exp.Avg):
+            once = f"(SELECT {by}, any_value(v0) lo FROM {f} WHERE v0 IS NOT NULL GROUP BY {by})"
+            if self.one(f"SELECT count(*) FROM (SELECT avg(lo) a, avg(DISTINCT lo) b FROM {once} GROUP BY {by_group}) "
+                        "WHERE abs(a - b) > 1e-9")[0]:
+                res.add("merged", "DISTINCT treats different rows with the same value as one row")
+            return self.one(f"SELECT avg(lo) FROM {once}")[0]
         should, lost = self.one(
             f"SELECT sum(a), sum(a - b) FROM (SELECT sum(lo) a, sum(DISTINCT lo) b FROM "
             f"(SELECT {by}, any_value(v0) lo FROM {f} WHERE v0 IS NOT NULL GROUP BY {by}) "

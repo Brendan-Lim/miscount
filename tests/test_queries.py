@@ -267,3 +267,13 @@ def test_max_does_not_hide_rows_that_a_join_left_out(shop):
                 "SELECT MAX(o.total) FROM orders o LEFT JOIN payments p ON p.order_id = o.order_id",
                 "SELECT MAX(p.amount) FROM orders o JOIN payments p ON p.order_id = o.order_id"):
         assert one(shop, sql).status == "ok"
+
+
+def test_average_of_distinct_values(shop):
+    """100, 50, 70 and 50: DISTINCT averages three values, not four rows."""
+    r = one(shop, "SELECT AVG(DISTINCT total) FROM orders")
+    assert (round(float(r.value), 2), float(r.once), kinds(r)) == (73.33, 67.5, {"merged"})
+    r = one(shop, "SELECT AVG(DISTINCT total) FROM orders WHERE order_id <> 4")
+    assert (r.status, round(float(r.value), 2), r.once) == ("ok", 73.33, None)
+    r = one(shop, "SELECT status, AVG(DISTINCT total) FROM orders GROUP BY status")
+    assert kinds(r) == {"merged"}  # the two paid orders of 50
