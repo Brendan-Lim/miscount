@@ -1,8 +1,10 @@
 """One small shop, small enough to check every number by hand."""
 import pytest
+import sqlglot
 from helpers import amount, database, kinds, run, table
 
 from miscount.load import Problem
+from miscount.trace import Tracer, totals
 
 SHOP = {
     # order 1 was paid in two parts, order 3 was never paid, order 4 has no customer
@@ -277,3 +279,39 @@ def test_average_of_distinct_values(shop):
     assert (r.status, round(float(r.value), 2), r.once) == ("ok", 73.33, None)
     r = one(shop, "SELECT status, AVG(DISTINCT total) FROM orders GROUP BY status")
     assert kinds(r) == {"merged"}  # the two paid orders of 50
+
+
+def test_no_total_is_passed_over_in_silence(shop):
+    """sqlglot does not know every function that adds rows up. DuckDB can list its own."""
+    names = shop.execute("SELECT DISTINCT function_name, len(parameters) FROM duckdb_functions() "
+                         "WHERE function_type = 'aggregate' AND function_name <> 'count_star'").fetchall()
+    assert len(names) > 80
+    for name, n in names:
+        tree = Tracer(shop, {"orders": {"total": "BIGINT"}}).prepare(
+            sqlglot.parse_one(f"SELECT {name}({', '.join(['total'] * n)}) FROM orders", read="duckdb"))
+        assert totals(tree), name
+
+
+@pytest.mark.parametrize("sql, total", [
+    ("SELECT PRODUCT(o.total) FROM orders o JOIN payments p USING (order_id)", "PRODUCT(o.total)"),
+    ("SELECT SUM(total), product(total) FILTER (total > 50) FROM orders", "PRODUCT(total) FILTER(WHERE total > 50)"),
+    ("SELECT status, FSUM(total) FROM orders GROUP BY ALL", "FSUM(total)"),
+    ("SELECT status, PRODUCT(total) OVER (PARTITION BY status) FROM orders", "PRODUCT(total) OVER (PARTITION BY status)"),
+    ("SELECT status FROM orders GROUP BY 1 HAVING PRODUCT(total) > 5", "PRODUCT(total)"),
+    ("SELECT * FROM (SELECT status, PRODUCT(total) AS x FROM orders GROUP BY 1)", "PRODUCT(total)"),
+])
+def test_a_total_it_does_not_know_gets_a_question_mark(shop, sql, total):
+    [r] = [r for r in run(shop, sql).results if r.status == "unknown"]
+    assert r.total.upper() == total.upper()
+    assert "does not know PRODUCT yet" in r.reason or "does not know FSUM yet" in r.reason
+
+
+def test_a_total_built_on_one_it_does_not_know(shop):
+    def statuses(fn):
+        sql = f"SELECT SUM(x) FROM (SELECT {fn}(o.total) AS x FROM orders o JOIN payments p USING (order_id))"
+        return [r.status for r in run(shop, sql).results]
+    assert "unknown" in statuses("PRODUCT") and statuses("PRODUCT") == statuses("BIT_XOR")
+
+
+def test_an_ordinary_function_is_not_a_total(shop):
+    assert run(shop, "SELECT list_aggregate([total], 'sum'), my_total FROM (SELECT total, total AS my_total FROM orders)").results == []

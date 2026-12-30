@@ -219,6 +219,11 @@ class Tracer:
 
     def prepare(self, tree):
         """Give every column its table name, expand *, and turn USING into ON."""
+        known = {n for [n] in self.con.execute(
+            "SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type = 'aggregate'").fetchall()}
+        for f in list(tree.find_all(exp.Anonymous)):  # sqlglot does not know that PRODUCT(x) is a total
+            if f.name.lower() in known:
+                f.replace(exp.AnonymousAggFunc(this=f.name, expressions=f.expressions))
         try:
             return qualify(tree, schema=self.schema, dialect="duckdb")
         except SqlglotError as e:

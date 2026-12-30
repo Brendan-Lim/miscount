@@ -218,7 +218,8 @@ class Checker:
         if isinstance(inner, UNAFFECTED):
             return self.picked(scope, res, inner, cond, view)
         if not isinstance(inner, (exp.Sum, exp.Avg, exp.Count, exp.CountIf)):
-            return self.unknown(res, f"Miscount does not know {inner.key.upper()} yet")
+            name = inner.name if isinstance(inner, exp.AnonymousAggFunc) else inner.key
+            return self.unknown(res, f"Miscount does not know {name.upper()} yet")
 
         arg = inner.this
         distinct = isinstance(arg, exp.Distinct)
