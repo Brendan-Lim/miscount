@@ -250,3 +250,20 @@ def test_a_repeat_that_does_not_move_the_average():
     con.execute("ALTER TABLE people ADD age INT DEFAULT 30")
     r = one(con, "SELECT AVG(p.age) FROM people p JOIN visits v ON v.person_id = p.id")
     assert "shifts" not in r.findings[0].text and "the average is the same" in r.findings[0].text
+
+
+def test_max_does_not_hide_rows_that_a_join_left_out(shop):
+    """It used to say that nothing was left out, without looking."""
+    texts = lambda r: " ".join(f.text for f in r.findings)
+    r = one(shop, "SELECT MAX(o.total) FROM orders o JOIN payments p ON p.order_id = o.order_id")
+    assert r.status == "info" and "1 row from orders has no match in payments" in texts(r)
+    r = one(shop, "WITH j AS (SELECT o.total FROM orders o JOIN payments p ON p.order_id = o.order_id) "
+                  "SELECT MIN(total) FROM j")
+    assert r.status == "info" and "1 row from orders has no match in payments (inside j)" in texts(r)
+    r = one(shop, "SELECT o.status, MAX(o.total) FILTER (o.total > 0) FROM orders o "
+                  "JOIN payments p ON p.order_id = o.order_id GROUP BY 1")
+    assert r.status == "info"
+    for sql in ("SELECT MAX(total) FROM orders",
+                "SELECT MAX(o.total) FROM orders o LEFT JOIN payments p ON p.order_id = o.order_id",
+                "SELECT MAX(p.amount) FROM orders o JOIN payments p ON p.order_id = o.order_id"):
+        assert one(shop, sql).status == "ok"

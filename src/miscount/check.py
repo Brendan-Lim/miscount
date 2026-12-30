@@ -216,8 +216,7 @@ class Checker:
         if isinstance(agg, exp.Filter):
             cond, inner = agg.expression.this, agg.this
         if isinstance(inner, UNAFFECTED):
-            res.add("note", "Repeated rows cannot change this.")
-            return res
+            return self.picked(scope, res, inner, cond, view)
         if not isinstance(inner, (exp.Sum, exp.Avg, exp.Count, exp.CountIf)):
             return self.unknown(res, f"Miscount does not know {inner.key.upper()} yet")
 
@@ -338,6 +337,29 @@ class Checker:
             self.left_out(res, scope, rid, item, f, chosen, inner, distinct, cond, name)
         if any(x.kind in ("twice", "merged") for x in res.findings):
             res.once = good
+        return res
+
+    def picked(self, scope, res, inner, cond, view) -> Result:
+        """MIN and MAX pick a value. A repeated row cannot change it, but one that a join left out can."""
+        res.add("note", "Repeated rows cannot change this.")
+        node = inner.this.expressions[0] if isinstance(inner.this, exp.Distinct) else inner.this
+        got = self.t.origin(scope, node)
+        if isinstance(got, Unknown) or not got or node.find(exp.Query, exp.Subquery):
+            res.add("note", "Miscount cannot tell if a join left rows out here")
+            res.status = "info"
+            return res
+        ids = sorted(flat(got), key=lambda r: (r.alias, r.column))
+        value = node.sql("duckdb")
+        names = {f"r{i}": f"{quote(r.alias)}.{quote(r.column)}" for i, r in enumerate(ids)}
+        guarded = f"CASE WHEN {cond.sql('duckdb')} THEN {value} END" if cond is not None else value
+        f, _ = self.frame(scope, {**names, "v0": guarded}, **view)
+        for i, rid in enumerate(ids):
+            self.left_out(res, scope, rid, Item(value, (rid,), got, node), quote(f), [f"r{i}"],
+                          exp.Avg(this=node), False, cond, "")
+        if any(x.kind != "note" for x in res.findings):  # worth knowing, but it may well be on purpose
+            for x in res.findings:
+                x.kind = "note"
+            res.status = "info"
         return res
 
     @staticmethod
