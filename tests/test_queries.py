@@ -211,3 +211,42 @@ def test_exact_copies_in_a_file(shop):
 def test_clear_problems(shop, sql, words):
     with pytest.raises(Problem, match=words):
         run(shop, sql)
+
+
+def visits(*rows):
+    return database({"people": table("id town", (1, "A"), (2, "A"), (3, "B"), (4, "B")),
+                     "visits": table("person_id n", *rows)})
+
+
+def test_an_average_with_zeros_for_no_match_is_right():
+    """Found in BIRD: the people without visits are not one visits row that repeats."""
+    con = visits((1, 6), (2, 2))
+    r = one(con, "SELECT AVG(COALESCE(v.n, 0)) FROM people p LEFT JOIN visits v ON v.person_id = p.id")
+    assert (r.status, r.value, r.once) == ("ok", 2, None)
+    r = one(con, "SELECT p.town, AVG(COALESCE(v.n, 0)) FROM people p LEFT JOIN visits v ON v.person_id = p.id GROUP BY 1")
+    assert r.status == "ok"
+
+
+def test_an_average_with_zeros_still_finds_a_repeat():
+    con = visits((1, 6), (2, 2))
+    con.execute("CREATE TABLE calls AS SELECT * FROM (VALUES (1), (1)) t(person_id)")
+    r = one(con, "SELECT AVG(COALESCE(v.n, 0)) FROM people p LEFT JOIN visits v ON v.person_id = p.id "
+                 "LEFT JOIN calls c ON c.person_id = p.id")
+    assert r.status == "look" and kinds(r) == {"twice"}
+    assert (float(r.value), float(r.once)) == (2.8, 2)
+    assert "1 row from visits is repeated by the join to calls" in r.findings[0].text
+
+
+def test_an_average_whose_zeros_repeat_is_not_guessed():
+    con = visits((1, 6), (2, 2))
+    con.execute("CREATE TABLE calls AS SELECT * FROM (VALUES (3), (3)) t(person_id)")
+    r = one(con, "SELECT AVG(COALESCE(v.n, 0)) FROM people p LEFT JOIN visits v ON v.person_id = p.id "
+                 "LEFT JOIN calls c ON c.person_id = p.id")
+    assert r.status == "unknown"
+
+
+def test_a_repeat_that_does_not_move_the_average():
+    con = visits((1, 6), (1, 6))
+    con.execute("ALTER TABLE people ADD age INT DEFAULT 30")
+    r = one(con, "SELECT AVG(p.age) FROM people p JOIN visits v ON v.person_id = p.id")
+    assert "shifts" not in r.findings[0].text and "the average is the same" in r.findings[0].text

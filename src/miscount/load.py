@@ -91,5 +91,7 @@ def load_folder(con, folder: Path) -> list[str]:
 
 def lock(con) -> None:
     """From here on, the query cannot read other files, write files or use the network."""
+    # Decimals added in another order differ in the last digits, and ties are broken another way.
+    con.execute("SET threads = 1")
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")

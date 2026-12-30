@@ -67,7 +67,9 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
     schema: dict = {}
     for table, column, kind in con.execute(
             "SELECT table_name, column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema = 'main' AND table_name NOT LIKE '__miscount%' ORDER BY ordinal_position").fetchall():
+            "WHERE table_schema = 'main' AND table_catalog <> 'temp' ORDER BY ordinal_position").fetchall():
+        if table.lower().startswith("__miscount"):
+            raise Problem(f"Miscount needs names that start with __miscount for itself. Rename {table}.")
         if column.lower() == "rowid":
             raise Problem(f"{table} has a column called rowid, which Miscount needs for itself. Rename it.")
         schema.setdefault(table.lower(), {})[column.lower()] = kind  # SQL ignores case, so CustomerID is customerid

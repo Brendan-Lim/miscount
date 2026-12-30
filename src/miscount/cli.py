@@ -75,6 +75,12 @@ def read(query: Path) -> str:
         return raw.decode("latin-1")
 
 
+def seconds(text: str) -> float:
+    if not float(text) > 0:  # also refuses nan
+        raise ValueError
+    return float(text)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="miscount", description="Find the rows your SQL total counted twice, or left out.")
     p.add_argument("query", type=Path, help="a file with one SELECT query")
@@ -82,7 +88,7 @@ def main(argv=None) -> int:
                                              "(default: the folder the query is in)")
     p.add_argument("--dialect", default="duckdb", help="the SQL you wrote: spark, hive, postgres, mysql, bigquery, "
                                                        "snowflake... (default: duckdb)")
-    p.add_argument("--timeout", type=float, default=600, metavar="SECONDS",
+    p.add_argument("--timeout", type=seconds, default=600, metavar="SECONDS",
                    help="stop if it takes longer than this (default: 600)")
     a = p.parse_args(argv)
     try:

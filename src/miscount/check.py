@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from sqlglot import exp
 
@@ -52,10 +54,11 @@ class Item:
 def num(x) -> str:
     if x is None:
         return "nothing"
-    x = float(x)
+    if not isinstance(x, (int, Decimal)):  # those two are exact
+        x = float(x)
     if not math.isfinite(x):
         return str(x)
-    return f"{x:,.0f}" if abs(x - round(x)) < 0.005 else f"{x:,.2f}"
+    return f"{round(x):,}" if abs(x - round(x)) < 0.005 else f"{x:,.2f}"
 
 
 def is_condition(node) -> bool:
@@ -286,6 +289,10 @@ class Checker:
                 values[f"w{i}"] = guarded(v)
                 v = f"CASE WHEN ({full}) IS NOT NULL THEN {v} END"
             values[f"v{i}"] = guarded(v)
+        if isinstance(inner, exp.Avg):  # to tell apart the rows that found no match
+            for i, x in enumerate(x for x in scope.sources if x.relation is not None and
+                                  (x.join is None or x.join.kind not in ("SEMI", "ANTI"))):
+                values[f"b{i}"] = f"{quote(x.alias)}.rowid"
         f, keys = self.frame(scope, values, **view)
         f = quote(f)
         if many and len({item.terms for item in items}) == 1 and \
@@ -368,11 +375,15 @@ class Checker:
         if self.one(f"SELECT count(*) {used} AND {no_blank}")[0]:
             self.unknown(res, f"some values are added where there is no {label} row")
             return None
-        # A repeated AVG row matters even when its value is 0.
+        single = by
         if isinstance(inner, exp.Avg):
-            used = f"FROM {f} WHERE {v} IS NOT NULL"
+            used = f"FROM {f} WHERE {v} IS NOT NULL"  # a repeated row matters even when its value is 0
+            if not self.zeros_are_separate(f"{used} AND {no_blank}", f, keys):
+                self.unknown(res, f"some rows without a match in {label} repeat")
+                return None
+            single += f", CASE WHEN {no_blank} THEN rowid END"
         self.t.run(f"CREATE OR REPLACE TEMP TABLE __miscount_rep AS SELECT {by}, count(*) n, sum({v}) s, "
-                   f"min({v}) lo, max({v}) hi {used} GROUP BY {by}")
+                   f"min({v}) lo, max({v}) hi {used} GROUP BY {single}")
         again, extra, differs = self.one(
             "SELECT count(*) FILTER (n > 1), coalesce(sum(s - lo) FILTER (n > 1), 0), "
             "count(*) FILTER (n > 1 AND lo <> hi) FROM __miscount_rep")
@@ -385,7 +396,10 @@ class Checker:
             if partner and not name and isinstance(inner, (exp.Sum, exp.Count)):
                 res.repeated_for = (label, partner)
             if isinstance(inner, exp.Avg):
-                text = f"{prefix}{rows(again, label, 'are')} {cause}, which shifts the average"
+                same = num(res.value) == num(self.one("SELECT avg(lo) FROM __miscount_rep")[0])
+                effect = "which shifts the average" if not same else \
+                    "which can shift the average of a group" if keys else "but the average is the same here"
+                text = f"{prefix}{rows(again, label, 'are')} {cause}, {effect}"
             else:
                 text = f"{prefix}{rows(again, label, 'are')} {cause}"
             res.add("twice", text, None if isinstance(inner, exp.Avg) else extra)
@@ -405,6 +419,14 @@ class Checker:
         if isinstance(inner, exp.Avg):
             return self.one("SELECT avg(lo) FROM __miscount_rep")[0]
         return extra
+
+    def zeros_are_separate(self, blank, f, keys) -> bool:
+        """AVG(COALESCE(v.n, 0)) after a LEFT JOIN: the people without visits have no visits row to follow.
+        They are right as they are when each one is a different row of some other table."""
+        n = self.one(f"SELECT count(*) {blank}")[0]
+        others = [c for c, *_ in self.t.run(f"DESCRIBE {f}").fetchall() if re.fullmatch(r"b\d+", c)]
+        return not n or any(self.one(f"SELECT count(*) FROM (SELECT DISTINCT {', '.join(keys + [c])} {blank} "
+                                     f"AND {c} IS NOT NULL)")[0] == n for c in others)
 
     def distinct(self, res, scope, f, keys, ids, inner):
         if isinstance(inner, exp.Count):
@@ -496,6 +518,8 @@ class Checker:
             return f"repeated in {rel.label}", ""
         found = [src for (_, before), (src, after) in zip(steps, steps[1:])
                  if self.one(f"SELECT count(*) FROM {after} a JOIN {before} b USING (id) WHERE a.n > b.n")[0]]
+        if not found:
+            return "repeated by a join", ""
         text = f"repeated by the join to {' and '.join(others(scope, src, rid) for src in found)}"
         if len(found) != 1:
             return text, ""

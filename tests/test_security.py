@@ -4,13 +4,16 @@ import signal
 import subprocess
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
 import pytest
 
+from miscount.check import num
 from miscount.cli import main
 from miscount.load import connect, load_folder, lock
+from miscount.run import check
 
 EVIL = "\x1b]52;c;cHduZWQ=\x07\x1b[2J\x1b[31mFAKE\x9b1m\u202eEKAF\x08"
 FOREVER = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT SUM(n) FROM r"
@@ -122,6 +125,12 @@ def test_names_cannot_add_sql(tmp_path, capsys):
     assert "= 6" in capsys.readouterr().out
 
 
+def test_a_file_named_like_our_tables(tmp_path, capsys):
+    assert run(folder(tmp_path, mymiscount="v\n1\n"), "SELECT SUM(v) FROM mymiscount") == 0
+    assert run(folder(tmp_path, __miscount_1="v\n1\n"), "SELECT SUM(v) FROM t") == 2
+    assert "Rename __miscount_1" in capsys.readouterr().err
+
+
 # -- the terminal -----------------------------------------------------------
 
 @pytest.mark.parametrize("sql", [
@@ -170,6 +179,12 @@ def test_a_query_that_never_ends_is_stopped(tmp_path, capsys):
     assert "Stopped after 1 second" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("value", ["nan", "0", "-1", "soon"])
+def test_a_time_limit_is_a_real_number(value, tmp_path):
+    with pytest.raises(SystemExit):
+        run(folder(tmp_path), "SELECT SUM(v) FROM t", "--timeout", value)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows sends Ctrl-C to the whole group")
 def test_ctrl_c_stops_it_and_leaves_nothing_behind(tmp_path):
     folder(tmp_path)
@@ -203,3 +218,17 @@ def test_the_answer_does_not_depend_on_the_time_zone(tmp_path):
            for zone in ("Asia/Singapore", "America/New_York", "UTC")}
     assert len(out) == 1
     assert "2024-01-01: 2" in out.pop()
+
+
+def test_the_answer_does_not_depend_on_the_number_of_cores(tmp_path):
+    """DuckDB adds with several threads, so the last digits of a large total can differ from run to run."""
+    duckdb.sql("SELECT (hash(range) % 100000000) / 100.0::DOUBLE AS v FROM range(1000000)").write_parquet(
+        str(tmp_path / "t.parquet"))
+    values = {check("SELECT SUM(v) FROM t", tmp_path).results[0].value for _ in range(5)}
+    assert len(values) == 1
+
+
+def test_large_exact_numbers_are_not_rounded():
+    assert num(9007199254740993) == "9,007,199,254,740,993"
+    assert num(Decimal("90071992547409.93")) == "90,071,992,547,409.93"
+    assert (num(2.0), num(Decimal("2.00")), num(2.5), num(-0.004)) == ("2", "2", "2.50", "0")
