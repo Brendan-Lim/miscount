@@ -169,6 +169,7 @@ It checks `SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, including running totals, `HAV
 
 - **Tried on 4,893 queries other people wrote**, from BIRD, ClinSQL and public GitHub projects about a real online marketplace.
 - **Nothing slipped through.** Duplicating rows in two standard benchmarks changed 576 totals. Miscount flagged every one.
+- **No AI, no guessing.** The same query on the same data gives the same answer.
 - **Your data stays with you.** The query can only read the files in the folder you choose, and it cannot use the network.
 
 **What's next:** `ROLLUP`, `STDDEV` and percentiles, and subqueries that run once per row. Today, Miscount answers `?` for these.
