@@ -310,7 +310,17 @@ def test_a_total_built_on_one_it_does_not_know(shop):
     def statuses(fn):
         sql = f"SELECT SUM(x) FROM (SELECT {fn}(o.total) AS x FROM orders o JOIN payments p USING (order_id))"
         return [r.status for r in run(shop, sql).results]
-    assert "unknown" in statuses("PRODUCT") and statuses("PRODUCT") == statuses("BIT_XOR")
+    assert statuses("PRODUCT") == statuses("BIT_XOR") == ["unknown", "info"]
+    assert statuses("SUM") == ["look", "info"] and statuses("MAX") == ["info", "ok"]
+
+
+def test_a_tick_is_not_given_above_a_question_mark(shop):
+    sql = ("WITH a AS (SELECT order_id, BIT_XOR(amount) AS x FROM payments GROUP BY 1), b AS (SELECT * FROM a), "
+           "c AS (SELECT order_id, SUM(amount) AS y FROM payments GROUP BY 1) ")
+    r = run(shop, sql + "SELECT SUM(x) FROM b").results[-1]
+    assert (r.status, r.findings[-1].text) == ("info", "This is built on a, which has a total Miscount can't check")
+    r = run(shop, sql + "SELECT SUM(y) FROM c").results[-1]  # the total it cannot check is somewhere else
+    assert (r.total, r.status) == ("SUM(y)", "ok")
 
 
 def test_an_ordinary_function_is_not_a_total(shop):

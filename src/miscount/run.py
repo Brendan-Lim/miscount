@@ -85,13 +85,15 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
     tracer.query(tree, {}, "")
     checker = Checker(tracer)
     by_scope = [(scope, checker.scope(scope)) for scope in tracer.scopes]
-    needs_look = [scope for scope, results in by_scope if any(r.status == "look" for r in results)]
+    doubts = [([scope for scope, results in by_scope if any(r.status == status for r in results)], why)
+              for status, why in (("look", "where a total needs a look"), ("unknown", "which has a total Miscount can't check"))]
     for scope, results in by_scope:
-        below = [s.label for s in scope.built_on if any(s is x for x in needs_look)]
-        for r in results:
-            if below and r.status == "ok":
+        fine = [r for r in results if r.status == "ok"]
+        for doubtful, why in doubts:
+            below = dict.fromkeys(s.label for s in scope.built_on if any(s is x for x in doubtful))
+            for r in fine if below else []:
                 r.status = "info"
-                r.add("note", f"This is built on {' and '.join(dict.fromkeys(below))}, where a total needs a look")
+                r.add("note", f"This is built on {' and '.join(below)}, {why}")
     used = sorted({t.name for t in original.find_all(exp.Table)} & set(schema))
     return Report([r for _, results in by_scope for r in results] + checker.skipped(), exact_copies(con, used))
 
