@@ -9,7 +9,7 @@ from .check import num
 from .load import Problem
 from .run import Report, check
 
-HEAD = {"twice": "counted twice", "merged": "left out", "blank": "left out", "left_out": "left out",
+HEAD = {"twice": "repeated", "merged": "left out", "blank": "left out", "left_out": "left out",
         "empty": "left out",
         "overlap": "groups overlap", "note": "note"}
 
@@ -31,7 +31,11 @@ def show(report: Report) -> str:
         for f in r.findings:
             amount = "" if f.amount is None else num(f.amount)
             out.append(f"     {HEAD[f.kind]:<15}{amount + '  ' if amount else ''}{f.text}")
-        if r.once is not None:
+        if r.repeated_for:
+            row, per = r.repeated_for
+            out.append(f"     If each {row} row should count once, the right total is {num(r.once)}.")
+            out.append(f"     If the value applies to each {per} row, like a price or a fee, {num(r.value)} is right.")
+        elif r.once is not None:
             out.append(f"     Counting each row once gives {num(r.once)}.")
         out.append("")
     for note in report.notes:

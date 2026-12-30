@@ -16,6 +16,7 @@ through WITH blocks, subqueries and joins. That is what this file does.
 from __future__ import annotations
 
 import itertools
+import re
 from dataclasses import dataclass, field
 
 import duckdb
@@ -67,7 +68,7 @@ class Scope:
 
     @property
     def has_totals(self) -> bool:
-        return any(aggregates(e) for e in self.select.expressions)
+        return bool(totals(self.select))
 
     def relation(self, alias: str) -> Relation | None:
         return next((s.relation for s in self.sources if s.alias == alias), None)
@@ -99,23 +100,72 @@ def own(node, *types):
     return out
 
 
+def windowed(window):
+    """The function a window runs: COUNT in COUNT(x) FILTER (...) OVER (...)."""
+    f = window.this
+    while isinstance(f, (exp.IgnoreNulls, exp.RespectNulls, exp.Filter)):
+        f = f.this
+    return f
+
+
 def aggregates(node):
-    """Aggregates that work on this SELECT's groups: outermost only, no window functions."""
+    """Aggregates that work on this SELECT's groups. A window function is not one, but in
+    SUM(SUM(x)) OVER (ORDER BY SUM(y)) the inner SUM(x) and SUM(y) are."""
     out, todo = [], [node]
     while todo:
         n = todo.pop(0)
-        if isinstance(n, (exp.Window, exp.Query, exp.Subquery)):
-            if isinstance(n, exp.Window):  # SUM(SUM(x)) OVER (...) has a real SUM(x) inside
-                todo.extend(c for a in n.this.iter_expressions() for c in [a])
+        if isinstance(n, (exp.Query, exp.Subquery)):
             continue
-        if isinstance(n, exp.Filter) and isinstance(n.this, exp.AggFunc):
+        if isinstance(n, exp.Window):
+            todo.extend(windowed(n).iter_expressions())
+            todo.extend(c for c in n.iter_expressions() if c is not n.this)
+        elif isinstance(n, exp.AggFunc) or (isinstance(n, exp.Filter) and isinstance(n.this, exp.AggFunc)):
             out.append(n)
-            continue
-        if isinstance(n, exp.AggFunc):
-            out.append(n)
-            continue
-        todo.extend(n.iter_expressions())
+        else:
+            todo.extend(n.iter_expressions())
     return out
+
+
+# Window functions that pick or number rows. They do not add anything up.
+NOT_TOTALS = (exp.RowNumber, exp.Rank, exp.DenseRank, exp.PercentRank, exp.CumeDist, exp.Ntile, exp.Lag, exp.Lead,
+              exp.FirstValue, exp.LastValue, exp.NthValue, exp.Min, exp.Max, exp.AnyValue)
+
+
+def window_totals(node, grouped: bool):
+    """Running totals and shares, such as SUM(x) OVER (...)."""
+    out = []
+    for w in own(node, exp.Window):
+        inner = windowed(w)
+        if isinstance(inner, NOT_TOTALS) or not isinstance(inner, exp.AggFunc):
+            continue
+        if not (grouped and any(aggregates(c) for c in inner.iter_expressions())):  # else the inner one is checked
+            out.append(w)
+    return out
+
+
+def totals(select) -> list:
+    """Every total in this SELECT, wherever it is: [(part, node)]. Subqueries are SELECTs of their own."""
+    grouped = select.args.get("group") is not None or any(aggregates(e) for e in select.expressions)
+    out = []
+    places = [("", e) for e in select.expressions]
+    places += [(part, select.args[key]) for key, part in (("having", "HAVING"), ("qualify", ""), ("order", ""))
+               if select.args.get(key) is not None]
+    for part, node in places:
+        out += [(part, a) for a in aggregates(node)] + [(part, w) for w in window_totals(node, grouped)]
+    return out
+
+
+def group_keys(select) -> list:
+    group = select.args.get("group")
+    if group is None:
+        return []
+    if group.args.get("all"):  # GROUP BY ALL
+        return [e.unalias() for e in select.expressions if not aggregates(e)]
+    return list(group.expressions)
+
+
+def join_labels(*labels) -> str:
+    return " > ".join(x for x in labels if x)
 
 
 def has_subtotals(select) -> bool:
@@ -144,6 +194,7 @@ class Tracer:
         self.count = itertools.count(1)
         self.base = {}
         self.scopes: list[Scope] = []  # every SELECT with a total in it, inner ones first
+        self.skipped: list = []        # totals Miscount cannot check: (where, node, reason)
         for table, columns in schema.items():
             self.base[table] = Relation(table, table, {c: ROWID for c in columns}, {"rowid": table})
 
@@ -210,6 +261,7 @@ class Tracer:
         return self.store_select(node, env, label)
 
     def opaque(self, node, env, label, why) -> Relation:
+        self.skip(node, label, f"{why} ({label})")
         name = self.fresh()
         self.run(f"CREATE OR REPLACE TEMP TABLE {quote(name)} AS {self.rename(node.copy(), env).sql('duckdb')}")
         cols = [r[0] for r in self.run(f"DESCRIBE {quote(name)}").fetchall()]
@@ -239,17 +291,41 @@ class Tracer:
         items += [(j.this, j) for j in select.args.get("joins") or []]
         for node, join in items:
             sources.append(self.source(node, join, env, label))
-        # Anything still pointing at a WITH block sits in a WHERE, SELECT or HAVING subquery.
+        self.look_inside(select, env, label)
+        # Anything still pointing at a WITH block sits in one of those inner queries.
         self.rename(select, env)
         scope = Scope(select, sources, label)
         if scope.has_totals:
             self.scopes.append(scope)
         return scope
 
+    def look_inside(self, select, env, label) -> None:
+        """Trace the queries inside SELECT, WHERE, HAVING, ORDER BY and ON. Their totals matter too."""
+        places = [("SELECT", e) for e in select.expressions]
+        places += [(name, select.args[key]) for key, name in
+                   (("where", "WHERE"), ("having", "HAVING"), ("qualify", "QUALIFY"), ("order", "ORDER BY"))
+                   if select.args.get(key) is not None]
+        places += [("JOIN", j.args["on"]) for j in select.args.get("joins") or [] if j.args.get("on") is not None]
+        for part, node in places:
+            for query in outer_queries(node):
+                where = join_labels(label, f"a subquery in {part}")
+                if query.find(exp.AggFunc) is None:
+                    continue
+                if self.is_correlated(query):
+                    self.skip(query, where, "it runs again for each row of the query around it")
+                else:
+                    self.query(query.copy(), env, where)
+
+    def skip(self, node, where, reason) -> None:
+        for select in node.find_all(exp.Select):
+            self.skipped += [(where, total, reason) for _, total in totals(select)]
+
     def source(self, node, join, env, label) -> Source:
         alias = node.alias_or_name
         lateral = isinstance(node, (exp.Lateral, exp.Unnest)) or not isinstance(node, (exp.Table, exp.Subquery))
         if lateral or (isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier)):
+            for query in outer_queries(node):
+                self.skip(query, join_labels(label, alias), "it runs again for each row of the query around it")
             return Source(alias, None, join)
         if isinstance(node, exp.Table):
             rel = env.get(node.name) if not node.db else None
@@ -258,12 +334,16 @@ class Tracer:
                 raise Problem(f"The query uses the table {node.name}, but there is no file with that name.")
             extra = node.args.get("pivots") or node.args.get("sample")
         else:
-            inner = f"{label} > {alias}" if label else alias
+            # sqlglot names an unnamed subquery _0
+            inner = join_labels(label, "a subquery in FROM" if re.fullmatch(r"_\d+", alias) else alias)
             if self.is_correlated(node.this):
+                self.skip(node.this, inner, "it runs again for each row of the query around it")
                 return Source(alias, None, join)
             rel = self.store(node.this, env, inner)
             extra = node.args.get("pivots") or node.args.get("sample")
         if extra:
+            for pivot in node.args.get("pivots") or []:
+                self.skipped += [(label, a, "it is inside a PIVOT") for a in aggregates(pivot)]
             return Source(alias, None, join)
         table = exp.to_table(rel.name, quoted=True)
         table.set("alias", exp.TableAlias(this=exp.to_identifier(alias, quoted=True)))
@@ -415,6 +495,13 @@ class Tracer:
         n, distinct = self.run(f"SELECT count({quote(col)}), count(DISTINCT {quote(col)}) "
                                f"FROM {quote(rel.name)}").fetchone()
         return n == distinct
+
+
+def outer_queries(node) -> list:
+    """The queries directly inside an expression, not the ones inside those."""
+    if isinstance(node, (exp.Query, exp.Subquery)):
+        return [node]
+    return [q for child in node.iter_expressions() for q in outer_queries(child)]
 
 
 def came_from(scope: Scope) -> list:

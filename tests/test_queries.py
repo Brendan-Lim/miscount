@@ -32,7 +32,7 @@ def one(con, sql, dialect="duckdb"):
 def test_join_counts_a_row_twice_and_drops_another(shop):
     r = one(shop, "SELECT SUM(o.total) FROM orders o JOIN payments p ON p.order_id = o.order_id")
     assert (r.value, r.once, amount(r, "twice"), amount(r, "left_out")) == (300, 200, 100, 70)
-    assert "after JOIN payments" in r.findings[0].text
+    assert r.findings[0].text == "1 row from orders is repeated by the join to payments"
 
 
 def test_same_join_is_fine_when_the_many_side_is_summed(shop):
@@ -104,8 +104,8 @@ def test_groups(shop):
 
 def test_having_only_looks_at_shown_groups(shop):
     sql = "SELECT o.order_id, SUM(o.total) FROM orders o JOIN payments p USING (order_id) GROUP BY 1 HAVING SUM(o.total) {} 150"
-    assert amount(one(shop, sql.format(">")), "twice") == 100
-    assert "twice" not in kinds(one(shop, sql.format("<")))
+    assert amount(run(shop, sql.format(">")).results[0], "twice") == 100
+    assert "twice" not in kinds(run(shop, sql.format("<")).results[0])
 
 
 def test_each_part_of_a_difference(shop):
@@ -182,7 +182,7 @@ def test_spark_and_hive(shop):
     "SELECT SUM(total + (SELECT max(amount) FROM payments)) FROM orders",
 ])
 def test_says_so_when_unsure(shop, sql):
-    r = one(shop, sql)
+    r = run(shop, sql).results[-1]  # the outer total: the ones inside it are checked separately
     assert (r.status, bool(r.reason), r.findings) == ("unknown", True, [])
 
 

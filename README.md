@@ -10,13 +10,16 @@ Miscount follows every row from your files to the total and measures both:
 $ miscount examples/shop/revenue_by_month.sql
 
 !  SUM(total) = 10,777
-     counted twice  1,634  20 rows from orders appear more than once after JOIN payments in paid
+     repeated       1,634  20 rows from orders are repeated by the join to payments in paid
      note           By group: 2026-11-01: 698; 2026-12-01: 523; 2026-10-01: 413
      left out       10 rows from orders have no match in payments (inside paid)
-     Counting each row once gives 9,143.
+     If each orders row should count once, the right total is 9,143.
+     If the value applies to each payments row, like a price or a fee, 10,777 is right.
 
 1 to look at
 ```
+
+The last two lines are there because Miscount cannot know what a value means. An order's total should count once. A $5 voucher used on two orders is $10.
 
 ## Try it
 
@@ -41,8 +44,8 @@ Everything runs on your computer. The query can read the files in that folder an
 
 | | |
 |---|---|
-| `!` | Rows were counted twice or left out. Check that you meant it. |
-| `i` | Good to know, such as which rows a `COUNT(*)` really counts. |
+| `!` | Rows were repeated or left out. Check that you meant it. |
+| `i` | Good to know, such as which rows a `COUNT(*)` really counts, or a group that is missing. |
 | `✓` | Each row was counted once, and no join dropped any. |
 | `?` | Miscount can't tell, and says why. It does not guess. |
 
@@ -52,9 +55,9 @@ The exit code is 0 when there is nothing to look at, 1 when there is, and 2 when
 
 ## What it understands
 
-`SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, through joins, `WITH` blocks, subqueries, `GROUP BY`, `DISTINCT` and `UNION ALL`. SQL for Spark, Hive, Postgres, BigQuery, Snowflake and others is translated first. Unusual functions may not translate.
+`SUM`, `COUNT`, `AVG`, `MIN` and `MAX`, through joins, `WITH` blocks, subqueries, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION ALL` and running totals such as `SUM(x) OVER (...)`. SQL for Spark, Hive, Postgres, BigQuery, Snowflake and others is translated first. Unusual functions may not translate.
 
-Not yet: `ROLLUP`, `CUBE`, `STDDEV` and other statistics, totals from window functions, and recursive queries. With `FROM a, b WHERE ...`, it finds repeated rows but cannot name the join.
+Not yet: `ROLLUP`, `CUBE`, `STDDEV` and other statistics, `PIVOT`, recursive queries, and subqueries that run again for each outer row. Miscount answers `?` for these. With `FROM a, b WHERE ...`, it finds repeated rows but cannot name the join.
 
 ## How it works
 

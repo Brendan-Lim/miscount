@@ -86,7 +86,7 @@ def check_loaded(con, sql: str, dialect: str = "duckdb") -> Report:
                 r.status = "info"
                 r.add("note", f"This is built on {' and '.join(dict.fromkeys(below))}, where a total needs a look")
     used = sorted({t.name for t in original.find_all(exp.Table)} & set(schema))
-    return Report([r for _, results in by_scope for r in results], exact_copies(con, used))
+    return Report([r for _, results in by_scope for r in results] + checker.skipped(), exact_copies(con, used))
 
 
 def check(sql: str, folder: Path, dialect: str = "duckdb") -> Report:

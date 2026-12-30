@@ -9,7 +9,8 @@ def test_example(capsys):
     assert main([str(SHOP / "revenue_by_month.sql")]) == 1
     out = capsys.readouterr().out
     assert "!  SUM(total) = 10,777" in out
-    assert "Counting each row once gives 9,143." in out
+    assert "If each orders row should count once, the right total is 9,143." in out
+    assert "If the value applies to each payments row, like a price or a fee, 10,777 is right." in out
 
 
 def test_exit_codes(tmp_path, capsys):
