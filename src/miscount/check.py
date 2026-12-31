@@ -23,6 +23,18 @@ def agg_call(inner, expr_sql: str) -> str:
     return f"{fn}({expr_sql})"
 
 
+def distinct_list(inner) -> bool:
+    """COLLECT_SET, ARRAY_AGG(DISTINCT ...) and friends: each value appears once."""
+    if isinstance(inner, (exp.ArrayUniqueAgg, exp.ApproxDistinct)):
+        return True
+    if not isinstance(inner, (exp.ArrayAgg, exp.GroupConcat)):
+        return False
+    node = inner.this
+    if isinstance(node, exp.Order):  # ARRAY_AGG(DISTINCT x ORDER BY x)
+        node = node.this
+    return isinstance(node, exp.Distinct)
+
+
 @dataclass
 class Finding:
     kind: str      # "twice", "overlap", "merged", "blank", "left_out", "empty" or "note"
@@ -223,7 +235,7 @@ class Checker:
         cond, inner = None, agg
         if isinstance(agg, exp.Filter):
             cond, inner = agg.expression.this, agg.this
-        if isinstance(inner, UNAFFECTED) and not inner.args.get("count"):  # MAX_BY(a, b, 2) can take one row twice
+        if (isinstance(inner, UNAFFECTED) and not inner.args.get("count")) or distinct_list(inner):
             return self.picked(scope, res, inner, cond, view)
         if not isinstance(inner, (exp.Sum, exp.Count, exp.CountIf) + DIST):
             name = inner.name if isinstance(inner, exp.AnonymousAggFunc) else inner.key
@@ -349,9 +361,11 @@ class Checker:
         return res
 
     def picked(self, scope, res, inner, cond, view) -> Result:
-        """MIN, MAX and the like pick a value. A repeated row cannot change it, but one that a join left out can."""
+        """MIN, MAX and distinct lists pick each value once: repetition cannot change them, but a join leaving rows out can."""
         res.add("note", "Repeated rows cannot change this.")
         node = inner.args.get("expression") or inner.this  # MAX_BY(a, b): only a row with a b can be picked
+        if isinstance(node, exp.Order):
+            node = node.this
         node = node.expressions[0] if isinstance(node, exp.Distinct) else node
         got = self.t.origin(scope, node)
         if isinstance(got, Unknown) or not got or node.find(exp.Query, exp.Subquery):
