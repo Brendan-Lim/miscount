@@ -8,9 +8,12 @@ from miscount.load import connect
 from miscount.run import check_loaded
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
-TOTALS = ["SUM({x})", "AVG({x})", "COUNT({x})", "COUNT(*)", "SUM(DISTINCT {x})", "AVG(DISTINCT {x})",
-          "COUNT(DISTINCT {x})", "SUM({x}) FILTER ({x} > 50)", "AVG({x}) FILTER ({x} > 50)",
-          "AVG(DISTINCT {x}) FILTER ({x} > 50)", "SUM(-{x})", "SUM({x} * 2)", "AVG(DISTINCT {x} * 2)",
+TOTALS = ["SUM({x})", "AVG({x})", "STDDEV({x})", "STDDEV_POP({x})", "STDDEV_SAMP({x})",
+          "VARIANCE({x})", "VAR_POP({x})", "VAR_SAMP({x})", "MEDIAN({x})",
+          "COUNT({x})", "COUNT(*)", "SUM(DISTINCT {x})", "AVG(DISTINCT {x})", "STDDEV(DISTINCT {x})",
+          "MEDIAN(DISTINCT {x})", "COUNT(DISTINCT {x})", "SUM({x}) FILTER ({x} > 50)", "AVG({x}) FILTER ({x} > 50)",
+          "STDDEV({x}) FILTER ({x} > 50)", "AVG(DISTINCT {x}) FILTER ({x} > 50)", "SUM(-{x})", "SUM({x} * 2)",
+          "AVG(DISTINCT {x} * 2)",
           "SUM(CASE WHEN {x} > 50 THEN {x} END)", "SUM(CASE WHEN {x} > 50 THEN 1 END)",
           "AVG(CASE WHEN {x} > 50 THEN 1 ELSE 0 END)", "COUNT(CASE WHEN {x} > 50 THEN 1 END)", "COUNT_IF({x} > 50)",
           "SUM(COALESCE({x}, 0))", "AVG(COALESCE({x}, 0))", "COUNT(DISTINCT CASE WHEN {x} > 50 THEN {x} END)"]
