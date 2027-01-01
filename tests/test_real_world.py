@@ -1,4 +1,6 @@
 """Things that real queries and real files do, found by running Miscount on 4,000 of them."""
+import gzip
+
 import pytest
 from helpers import amount, database, kinds, run, table
 from test_queries import one, shop  # noqa: F401
@@ -169,3 +171,68 @@ def test_helpful_messages(tmp_path, capsys, orders, message):
     (tmp_path / "q.sql").write_text(QUERY)
     assert main([str(tmp_path / "q.sql")]) == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("filename, content", [
+    ("orders.csv.gz", ORDERS),
+    ("orders.tsv.gz", ORDERS.replace(",", "\t")),
+    ("ORDERS.CSV.GZ", ORDERS),
+])
+def test_compressed_files_load_and_stay_untouched(tmp_path, capsys, filename, content):
+    raw = gzip.compress(content.encode("utf-8"))
+    gz = tmp_path / filename
+    gz.write_bytes(raw)
+    (tmp_path / "payments.csv").write_text(PAYMENTS, encoding="utf-8")
+    q = tmp_path / "q.sql"
+    q.write_text(QUERY, encoding="utf-8")
+    before = sorted(p.name for p in tmp_path.iterdir())
+    assert main([str(q)]) == 1
+    assert "SUM(o.total) = 20" in capsys.readouterr().out
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert gz.read_bytes() == raw
+
+
+@pytest.mark.parametrize("coding", ["utf-8-sig", "utf-16", "latin-1"])
+def test_compressed_files_from_windows(tmp_path, coding, capsys):
+    content = "order_id,total,name\n1,10,José\n2,20,Ann\n".encode(coding)
+    (tmp_path / "orders.csv.gz").write_bytes(gzip.compress(content))
+    (tmp_path / "payments.csv").write_text(PAYMENTS, encoding="utf-8")
+    q = tmp_path / "q.sql"
+    q.write_bytes(f"{QUERY} WHERE o.name = 'José'; -- José\r\n".encode(coding))
+    assert main([str(q)]) == 1
+    assert "SUM(o.total) = 20" in capsys.readouterr().out
+
+
+def test_duplicate_plain_and_compressed_table(tmp_path, capsys):
+    files(tmp_path, orders=ORDERS, payments=PAYMENTS)
+    (tmp_path / "orders.csv.gz").write_bytes(gzip.compress(ORDERS.encode("utf-8")))
+    q = tmp_path / "q.sql"
+    q.write_text(QUERY, encoding="utf-8")
+    assert main([str(q)]) == 2
+    assert "orders.csv and orders.csv.gz would both be the table orders. Rename one." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [
+    b"not actually gzip",
+    gzip.compress((ORDERS * 200).encode("utf-8"))[:30],
+    gzip.compress((ORDERS * 200).encode("utf-16"))[:30],
+])
+def test_bad_compressed_file_stops_cleanly(tmp_path, capsys, bad):
+    (tmp_path / "orders.csv.gz").write_bytes(bad)
+    (tmp_path / "payments.csv").write_text(PAYMENTS, encoding="utf-8")
+    q = tmp_path / "q.sql"
+    q.write_text(QUERY, encoding="utf-8")
+    assert main([str(q)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Could not read orders.csv.gz:")
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("ignored", ["notes.gz", "backup.tar.gz", "orders.parquet.gz"])
+def test_other_gz_files_are_skipped(tmp_path, capsys, ignored):
+    files(tmp_path, orders=ORDERS, payments=PAYMENTS)
+    (tmp_path / ignored).write_bytes(b"not read")
+    q = tmp_path / "q.sql"
+    q.write_text(QUERY, encoding="utf-8")
+    assert main([str(q)]) == 1
+    assert "SUM(o.total) = 20" in capsys.readouterr().out
