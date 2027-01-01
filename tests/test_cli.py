@@ -33,7 +33,7 @@ def test_exit_codes(tmp_path, capsys):
     q = tmp_path / "q.sql"
     q.write_text("SELECT SUM(total) FROM orders")
     assert main([str(q), "--data", str(SHOP)]) == 0
-    q.write_text("SELECT STDDEV(total) FROM orders")
+    q.write_text("SELECT BIT_XOR(total) FROM orders")
     assert main([str(q), "--data", str(SHOP)]) == 2
     assert "I can't tell" in capsys.readouterr().out
     assert main([str(tmp_path / "missing.sql")]) == 2

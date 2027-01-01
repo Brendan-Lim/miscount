@@ -1,9 +1,14 @@
 """One small shop, small enough to check every number by hand."""
+import math
+from pathlib import Path
+
 import pytest
 import sqlglot
 from helpers import amount, database, kinds, run, table
 
-from miscount.load import Problem
+from miscount.check import num
+from miscount.load import Problem, connect
+from miscount.run import check_loaded
 from miscount.trace import Tracer, totals
 
 SHOP = {
@@ -177,7 +182,7 @@ def test_spark_and_hive(shop):
 
 @pytest.mark.parametrize("sql", [
     "SELECT status, SUM(total) FROM orders GROUP BY ROLLUP (status)",
-    "SELECT STDDEV(total) FROM orders",
+    "SELECT BIT_XOR(total) FROM orders",
     "SELECT SUM(i.price * p.amount) FROM orders o JOIN items i USING (order_id) JOIN payments p USING (order_id)",
     "SELECT SUM(s) FROM (SELECT SUM(total) OVER () s FROM orders)",
     "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT SUM(i) FROM n",
@@ -325,3 +330,55 @@ def test_a_tick_is_not_given_above_a_question_mark(shop):
 
 def test_an_ordinary_function_is_not_a_total(shop):
     assert run(shop, "SELECT list_aggregate([total], 'sum'), my_total FROM (SELECT total, total AS my_total FROM orders)").results == []
+
+
+@pytest.mark.parametrize("fn", ["STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "MEDIAN"])
+def test_spread_and_median_on_example_shop(fn):
+    shop_dir = Path(__file__).parent.parent / "examples" / "shop"
+    con = connect()
+    for name in ("orders", "payments"):
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_csv('{shop_dir}/{name}.csv')")
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+
+    [r] = check_loaded(con, f"SELECT {fn}(o.total) {join}").results
+    want = con.execute(f"SELECT {fn}(o.total) {join}").fetchone()[0]
+    want_once = con.execute(f"SELECT {fn}(total) FROM orders WHERE order_id IN (SELECT order_id FROM payments)").fetchone()[0]
+    assert r.status == "look"
+    assert math.isclose(float(r.value), float(want), rel_tol=1e-9)
+    assert math.isclose(float(r.once), float(want_once), rel_tol=1e-9)
+    assert all(f.amount is None for f in r.findings)
+    assert "which shifts the average" not in r.findings[0].text
+    assert ("but the result is the same here" if fn == "MEDIAN" else "which shifts the result") in r.findings[0].text
+
+    [ok] = check_loaded(con, f"SELECT {fn}(total) FROM orders").results
+    want_ok = con.execute(f"SELECT {fn}(total) FROM orders").fetchone()[0]
+    assert ok.status == "ok"
+    assert math.isclose(float(ok.value), float(want_ok), rel_tol=1e-9)
+
+
+def test_spread_median_and_avg_wording_and_edge_cases(shop):
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+    [avg_r] = run(shop, f"SELECT AVG(o.total) {join}").results
+    assert "which shifts the average" in avg_r.findings[0].text
+
+    [std_r] = run(shop, f"SELECT STDDEV(o.total) {join}").results
+    assert (std_r.status, num(std_r.value), num(std_r.once)) == ("look", "28.87", "28.87")
+    assert "but the result is the same here" in std_r.findings[0].text
+
+    [grp_r] = run(shop, f"SELECT o.status, STDDEV(o.total) {join} GROUP BY 1").results
+    assert "which can shift the result of a group" in grp_r.findings[0].text
+
+    [dist_r] = run(shop, "SELECT STDDEV(DISTINCT total) FROM orders").results
+    assert kinds(dist_r) == {"merged"}
+
+    [win_r] = run(shop, "SELECT status, STDDEV(total) OVER () FROM orders").results
+    assert win_r.status == "ok"
+
+    con = database({
+        "people": table("id age", (1, 20), (2, 40), (3, 60)),
+        "visits": table("person_id n", (1, 2), (1, 2), (2, 4)),
+    })
+    [left_ok] = run(con, "SELECT STDDEV(COALESCE(v.n, 0)) FROM people p LEFT JOIN visits v ON v.person_id = p.id").results
+    assert (left_ok.status, num(left_ok.value)) == ("ok", "1.63")
+    [left_look] = run(con, "SELECT STDDEV(p.age) FROM people p LEFT JOIN visits v ON v.person_id = p.id").results
+    assert (left_look.status, num(left_look.value), num(left_look.once)) == ("look", "19.15", "20")

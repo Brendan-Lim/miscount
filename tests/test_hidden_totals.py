@@ -42,7 +42,6 @@ def test_same_answer_is_not_repeated(shop):  # noqa: F811
     "SELECT o.order_id FROM orders o WHERE o.total > (SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.order_id)",
     "SELECT o.order_id, (SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.order_id) AS paid FROM orders o",
     "SELECT o.order_id, x.paid FROM orders o, LATERAL (SELECT SUM(p.amount) AS paid FROM payments p WHERE p.order_id = o.order_id) x",
-    "SELECT status, STDDEV(total) OVER () FROM orders",
     "SELECT order_id, SUM(total) OVER w FROM orders WINDOW w AS (PARTITION BY status)",
     "SELECT status, COUNT(*) OVER () FROM orders GROUP BY 1",
     "SELECT * FROM payments PIVOT (SUM(amount) FOR method IN ('card', 'cash'))",

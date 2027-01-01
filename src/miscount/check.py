@@ -13,6 +13,13 @@ from .trace import (Rid, Scope, Tracer, Unknown, aggregates, flat, group_keys, h
                     plain, totals, value_parts)
 
 UNAFFECTED = (exp.Min, exp.Max, exp.AnyValue)  # repeating a row does not change these
+DIST = (exp.Avg, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.VariancePop, exp.Median)
+
+
+def agg_call(inner, expr_sql: str) -> str:
+    """Format `inner` as a DuckDB aggregate call on `expr_sql`."""
+    fn = type(inner)(this=exp.Literal.number(1)).sql("duckdb").split("(", 1)[0]
+    return f"{fn}({expr_sql})"
 
 
 @dataclass
@@ -217,7 +224,7 @@ class Checker:
             cond, inner = agg.expression.this, agg.this
         if isinstance(inner, UNAFFECTED):
             return self.picked(scope, res, inner, cond, view)
-        if not isinstance(inner, (exp.Sum, exp.Avg, exp.Count, exp.CountIf)):
+        if not isinstance(inner, (exp.Sum, exp.Count, exp.CountIf) + DIST):
             name = inner.name if isinstance(inner, exp.AnonymousAggFunc) else inner.key
             return self.unknown(res, f"Miscount does not know {name.upper()} yet")
 
@@ -243,7 +250,7 @@ class Checker:
             return self.counting(scope, res, guarded(f"CASE WHEN {arg.sql('duckdb')} THEN 1 ELSE 0 END"), view)
         if isinstance(inner, exp.Sum) and not distinct and self.t.origin(scope, arg) == frozenset():
             return self.counting(scope, res, guarded(arg.sql("duckdb")), view)  # SUM(CASE WHEN ... THEN 1 ELSE 0 END)
-        if isinstance(inner, (exp.Avg, exp.Count)) and not distinct and arg.find(exp.Column) and \
+        if isinstance(inner, (exp.Count,) + DIST) and not distinct and arg.find(exp.Column) and \
                 (is_condition(arg) or self.t.origin(scope, arg) == frozenset()):
             if isinstance(inner, exp.Count):  # COUNT(CASE WHEN ... THEN 1 END)
                 return self.counting(scope, res, guarded(f"CASE WHEN {arg.sql('duckdb')} IS NOT NULL THEN 1 END"), view)
@@ -289,7 +296,7 @@ class Checker:
                 values[f"w{i}"] = guarded(v)
                 v = f"CASE WHEN ({full}) IS NOT NULL THEN {v} END"
             values[f"v{i}"] = guarded(v)
-        if isinstance(inner, exp.Avg):  # to tell apart the rows that found no match
+        if isinstance(inner, DIST):  # to tell apart the rows that found no match
             for i, x in enumerate(x for x in scope.sources if x.relation is not None and
                                   (x.join is None or x.join.kind not in ("SEMI", "ANTI"))):
                 values[f"b{i}"] = f"{quote(x.alias)}.rowid"
@@ -300,8 +307,8 @@ class Checker:
             # price + freight, both from the same rows and never blank: one value, one message.
             return self.aggregate(scope, agg, text, by, shown_only, whole=True)
 
-        if isinstance(inner, exp.Avg):
-            res.value = self.one(f"SELECT avg({'DISTINCT ' if distinct else ''}v0) FROM {f}")[0]
+        if isinstance(inner, DIST):
+            res.value = self.one(f"SELECT {agg_call(inner, ('DISTINCT ' if distinct else '') + 'v0')} FROM {f}")[0]
         elif distinct:
             fn = "count" if isinstance(inner, exp.Count) else "sum"
             by = f" GROUP BY {', '.join(keys)}" if keys else ""
@@ -331,7 +338,7 @@ class Checker:
                         res.status, res.reason, res.findings = "ok", "", []
                         return self.counting(scope, res, item.value if cond is None else guarded(item.value), view)
                     return res
-                good = (extra if isinstance(inner, exp.Avg) else
+                good = (extra if isinstance(inner, DIST) else
                         None if good is None else good - extra)
             if many:
                 self.blanks(res, f, i, chosen, scope.label_of(rid), name)
@@ -399,7 +406,7 @@ class Checker:
             self.unknown(res, f"some values are added where there is no {label} row")
             return None
         single = by
-        if isinstance(inner, exp.Avg):
+        if isinstance(inner, DIST):
             used = f"FROM {f} WHERE {v} IS NOT NULL"  # a repeated row matters even when its value is 0
             if not self.zeros_are_separate(f"{used} AND {no_blank}", f, keys):
                 self.unknown(res, f"some rows without a match in {label} repeat")
@@ -418,29 +425,30 @@ class Checker:
             cause, partner = self.culprit(scope, rid)
             if partner and not name and isinstance(inner, (exp.Sum, exp.Count)):
                 res.repeated_for = (label, partner)
-            if isinstance(inner, exp.Avg):
-                same = num(res.value) == num(self.one("SELECT avg(lo) FROM __miscount_rep")[0])
-                effect = "which shifts the average" if not same else \
-                    "which can shift the average of a group" if keys else "but the average is the same here"
+            if isinstance(inner, DIST):
+                what = "average" if isinstance(inner, exp.Avg) else "result"
+                same = num(res.value) == num(self.one(f"SELECT {agg_call(inner, 'lo')} FROM __miscount_rep")[0])
+                effect = f"which shifts the {what}" if not same else \
+                    f"which can shift the {what} of a group" if keys else f"but the {what} is the same here"
                 text = f"{prefix}{rows(again, label, 'are')} {cause}, {effect}"
             else:
                 text = f"{prefix}{rows(again, label, 'are')} {cause}"
-            res.add("twice", text, None if isinstance(inner, exp.Avg) else extra)
-            if keys and not isinstance(inner, exp.Avg):
+            res.add("twice", text, None if isinstance(inner, DIST) else extra)
+            if keys and not isinstance(inner, DIST):
                 worst = self.t.run(f"SELECT {', '.join(keys)}, sum(s - lo) x FROM __miscount_rep WHERE n > 1 "
                                    f"GROUP BY {', '.join(keys)} ORDER BY abs(x) DESC, {', '.join(keys)}").fetchall()
                 shown = "; ".join(f"{', '.join(show(k) for k in w[:-1])}: {num(w[-1])}" for w in worst[:3])
                 more = f"; and {len(worst) - 3} more groups" if len(worst) > 3 else ""
                 res.add("note", f"By group: {shown}{more}")
-        if keys and not isinstance(inner, exp.Avg):
+        if keys and not isinstance(inner, DIST):
             many, over = self.one(
                 f"SELECT count(*), coalesce(sum(t - lo), 0) FROM (SELECT {', '.join(ids)}, sum(lo) t, min(lo) lo, "
                 f"count(*) n, count(DISTINCT lo) d FROM __miscount_rep GROUP BY {', '.join(ids)}) WHERE n > 1 AND d = 1")
             if many:
                 res.add("overlap", f"{prefix}{rows(many, label, 'are')} in more than one group. "
                                    "Each group can be right, but do not add the groups together", over)
-        if isinstance(inner, exp.Avg):
-            return self.one("SELECT avg(lo) FROM __miscount_rep")[0]
+        if isinstance(inner, DIST):
+            return self.one(f"SELECT {agg_call(inner, 'lo')} FROM __miscount_rep")[0]
         return extra
 
     def zeros_are_separate(self, blank, f, keys) -> bool:
@@ -456,12 +464,12 @@ class Checker:
             return res.value
         by = ", ".join(keys + ids)
         by_group = ", ".join(keys) or "()"
-        if isinstance(inner, exp.Avg):
+        if isinstance(inner, DIST):
             once = f"(SELECT {by}, any_value(v0) lo FROM {f} WHERE v0 IS NOT NULL GROUP BY {by})"
-            if self.one(f"SELECT count(*) FROM (SELECT avg(lo) a, avg(DISTINCT lo) b FROM {once} GROUP BY {by_group}) "
-                        "WHERE abs(a - b) > 1e-9")[0]:
+            if self.one(f"SELECT count(*) FROM (SELECT {agg_call(inner, 'lo')} a, {agg_call(inner, 'DISTINCT lo')} b "
+                        f"FROM {once} GROUP BY {by_group}) WHERE coalesce(abs(a - b) > 1e-9, a IS DISTINCT FROM b)")[0]:
                 res.add("merged", "DISTINCT treats different rows with the same value as one row")
-            return self.one(f"SELECT avg(lo) FROM {once}")[0]
+            return self.one(f"SELECT {agg_call(inner, 'lo')} FROM {once}")[0]
         should, lost = self.one(
             f"SELECT sum(a), sum(a - b) FROM (SELECT sum(lo) a, sum(DISTINCT lo) b FROM "
             f"(SELECT {by}, any_value(v0) lo FROM {f} WHERE v0 IS NOT NULL GROUP BY {by}) "
@@ -584,7 +592,7 @@ class Checker:
                 n, amount = worth
                 if not n:
                     continue  # these rows would have added nothing
-                if distinct or isinstance(inner, exp.Avg) or amount == n:
+                if distinct or isinstance(inner, DIST) or amount == n:
                     amount = None  # for a count, the text already says it
             if src.join.kind in ("SEMI", "ANTI"):
                 res.add("note", f"{prefix}{rows(n, label, 'are')} removed by {describe(src)}, as asked")
@@ -682,7 +690,7 @@ class Checker:
             v = f"CASE WHEN {cond.sql('duckdb')} THEN {v} END"
         ref = f"{quote(rid.alias)}.{quote(rid.column)}"
         table = self.temp(f"SELECT {ref} id, any_value({v}) v FROM {tables} WHERE {ref} IN (SELECT id FROM {ids}) GROUP BY 1")
-        if isinstance(inner, exp.Avg):
+        if isinstance(inner, DIST):
             return self.one(f"SELECT count(v), NULL FROM {table}")
         n, amount = self.one(f"SELECT count(*) FILTER (v::DOUBLE <> 0), sum(v::DOUBLE) FROM {table}")
         return n, amount if known else None
@@ -706,7 +714,7 @@ class Checker:
                 n, amount = worth
                 if not n:
                     continue
-                if distinct or isinstance(inner_fn, exp.Avg) or amount == n:
+                if distinct or isinstance(inner_fn, DIST) or amount == n:
                     amount = None
             res.add("left_out", f"{prefix}{rows(n, label, 'have')} no match in "
                                 f"{others(rel.scope, src, inner)} (inside {rel.label})", amount)
@@ -724,7 +732,7 @@ class Checker:
         names = {f"r{i}": f"{quote(r.alias)}.{quote(r.column)}" for i, r in enumerate(rids)}
         f, _ = self.frame(scope, {**names, "v0": value}, **view)
         f = quote(f)
-        total, used = ("avg(v0)", "v0 IS NOT NULL") if average else ("coalesce(sum(v0), 0)", "v0 <> 0")
+        total, used = (agg_call(average, "v0"), "v0 IS NOT NULL") if average else ("coalesce(sum(v0), 0)", "v0 <> 0")
         res.value, n = self.one(f"SELECT {total}, count(*) FILTER ({used}) FROM {f}")
         counts = [self.one(f"SELECT count(r{i}), count(DISTINCT r{i}) FROM {f} WHERE {used}")
                   for i in range(len(rids))]
@@ -739,7 +747,8 @@ class Checker:
         if repeated:
             what = rows(n, scope.label_of(rids[single[0]])) if single else f"{n:,} joined rows"
             others_ = " or ".join(f"{d:,} from {label}" for label, d in repeated)
-            res.add("note", f"This {'averages over' if average else 'counts'} {what}, not {others_}")
+            verb = "averages over" if isinstance(average, exp.Avg) else "uses" if average else "counts"
+            res.add("note", f"This {verb} {what}, not {others_}")
         if repeated and res.status == "ok":
             res.status = "info"
         return res
