@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import gzip
 import re
 import shutil
 import tempfile
+import zlib
 from pathlib import Path
 
 import duckdb
@@ -51,7 +53,8 @@ def exactly(f: Path) -> str:
 def encoding(f: Path) -> str:
     """Excel on Windows often saves CSV files as Latin-1 or UTF-16."""
     decoder = codecs.getincrementaldecoder("utf-8")()
-    with f.open("rb") as data:
+    opener = gzip.open if f.suffix.lower() == ".gz" else open
+    with opener(f, "rb") as data:
         if data.read(2) in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
             return "utf-16"
         data.seek(0)
@@ -69,19 +72,23 @@ def load_folder(con, folder: Path) -> list[str]:
         raise Problem(f"There is no folder called {folder}")
     names: dict[str, Path] = {}
     for f in sorted(folder.iterdir()):
-        reader = READERS.get(f.suffix.lower())
+        suffix = f.suffix.lower()
+        inner = Path(f.stem) if suffix == ".gz" else f
+        if suffix == ".gz" and inner.suffix.lower() == ".parquet":
+            continue
+        reader = READERS.get(inner.suffix.lower())
         if reader is None or f.name.startswith("."):
             continue
-        name = f.stem.lower()
+        name = inner.stem.lower()
         if name in names:
             raise Problem(f"{names[name].name} and {f.name} would both be the table {name}. Rename one.")
         if f.stat().st_size == 0:
             raise Problem(f"{f.name} is empty.")
-        if f.suffix.lower() != ".parquet":
-            reader = reader.replace("utf-8", encoding(f))
         try:
+            if inner.suffix.lower() != ".parquet":
+                reader = reader.replace("utf-8", encoding(f))
             con.execute(f"CREATE TABLE {quote(name)} AS SELECT * FROM {reader}", [exactly(f)])
-        except duckdb.Error as e:
+        except (duckdb.Error, OSError, EOFError, zlib.error) as e:
             raise Problem(f"Could not read {f.name}: {str(e).splitlines()[0]}") from e
         names[name] = f
     if not names:
