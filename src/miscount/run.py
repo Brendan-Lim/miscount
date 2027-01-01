@@ -12,24 +12,27 @@ from sqlglot.errors import SqlglotError
 
 from .check import Checker, Result
 from .load import Problem, connect, load_folder, lock, quote
+from .script import one_query
 from .trace import Tracer
 
 
 def parse(sql: str, dialect: str):
+    def translate(tree):
+        return tree if dialect == "duckdb" else sqlglot.parse_one(tree.sql("duckdb"), read="duckdb")
+
     try:
         trees = [t for t in sqlglot.parse(sql, read=dialect) if t is not None and not isinstance(t, exp.Semicolon)]
-        if len(trees) != 1:
-            raise Problem(f"Expected one query, found {len(trees)}.")
-        if dialect != "duckdb":
-            trees = [sqlglot.parse_one(trees[0].sql("duckdb"), read="duckdb")]
-        trees[0].sql("duckdb")  # fails here, not halfway through a check
+        if not trees:
+            raise Problem("Expected one query, found 0.")
+        tree = translate(trees[0]) if len(trees) == 1 else one_query(trees, translate)
+        tree.sql("duckdb")  # fails here, not halfway through a check
     except SqlglotError as e:
         raise Problem(f"Could not read the SQL: {str(e).splitlines()[0]}") from e
     except (AttributeError, TypeError, KeyError, IndexError) as e:  # sqlglot trips over some odd functions
         raise Problem(f"Could not translate the SQL from {dialect}.") from e
-    if not isinstance(trees[0], (exp.Query, exp.Subquery)):
+    if not isinstance(tree, (exp.Query, exp.Subquery)):
         raise Problem("Miscount only reads SELECT queries.")
-    return trees[0]
+    return tree
 
 
 def drop_schemas(tree) -> None:
