@@ -12,7 +12,8 @@ from .load import Problem, quote
 from .trace import (Rid, Scope, Tracer, Unknown, aggregates, flat, group_keys, has_subtotals, join_labels, own,
                     plain, totals, value_parts)
 
-UNAFFECTED = (exp.Min, exp.Max, exp.AnyValue)  # repeating a row does not change these
+# repeating a row does not change these
+UNAFFECTED = (exp.Min, exp.Max, exp.AnyValue, exp.LogicalAnd, exp.LogicalOr, exp.ArgMax, exp.ArgMin)
 DIST = (exp.Avg, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.VariancePop, exp.Median)
 
 
@@ -222,7 +223,7 @@ class Checker:
         cond, inner = None, agg
         if isinstance(agg, exp.Filter):
             cond, inner = agg.expression.this, agg.this
-        if isinstance(inner, UNAFFECTED):
+        if isinstance(inner, UNAFFECTED) and not inner.args.get("count"):  # MAX_BY(a, b, 2) can take one row twice
             return self.picked(scope, res, inner, cond, view)
         if not isinstance(inner, (exp.Sum, exp.Count, exp.CountIf) + DIST):
             name = inner.name if isinstance(inner, exp.AnonymousAggFunc) else inner.key
@@ -348,9 +349,10 @@ class Checker:
         return res
 
     def picked(self, scope, res, inner, cond, view) -> Result:
-        """MIN and MAX pick a value. A repeated row cannot change it, but one that a join left out can."""
+        """MIN, MAX and the like pick a value. A repeated row cannot change it, but one that a join left out can."""
         res.add("note", "Repeated rows cannot change this.")
-        node = inner.this.expressions[0] if isinstance(inner.this, exp.Distinct) else inner.this
+        node = inner.args.get("expression") or inner.this  # MAX_BY(a, b): only a row with a b can be picked
+        node = node.expressions[0] if isinstance(node, exp.Distinct) else node
         got = self.t.origin(scope, node)
         if isinstance(got, Unknown) or not got or node.find(exp.Query, exp.Subquery):
             res.add("note", "Miscount cannot tell if a join left rows out here")
