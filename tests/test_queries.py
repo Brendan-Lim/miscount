@@ -382,3 +382,48 @@ def test_spread_median_and_avg_wording_and_edge_cases(shop):
     assert (left_ok.status, num(left_ok.value)) == ("ok", "1.63")
     [left_look] = run(con, "SELECT STDDEV(p.age) FROM people p LEFT JOIN visits v ON v.person_id = p.id").results
     assert (left_look.status, num(left_look.value), num(left_look.once)) == ("look", "19.15", "20")
+
+
+@pytest.mark.parametrize("sql, dialect, status", [
+    ("SELECT BOOL_AND(total > 0) FROM orders", "duckdb", "ok"),
+    ("SELECT BOOL_OR(o.status = 'refunded') {join}", "duckdb", "info"),
+    ("SELECT MAX_BY(o.customer_id, o.total) {join}", "duckdb", "info"),
+    ("SELECT MIN_BY(o.customer_id, o.total) {join}", "spark", "info"),
+    ("SELECT BIT_XOR(o.customer_id) {join}", "duckdb", "unknown"),
+])
+def test_picking_totals_on_example_shop(sql, dialect, status):
+    shop_dir = Path(__file__).parent.parent / "examples" / "shop"
+    con = connect()
+    for name in ("orders", "payments"):
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_csv('{shop_dir}/{name}.csv')")
+    sql = sql.format(join="FROM orders o JOIN payments p ON p.order_id = o.order_id")
+
+    [r] = check_loaded(con, sql, dialect).results
+    assert r.status == status
+    texts = [f.text for f in r.findings]
+    if status == "unknown":
+        assert "does not know" in r.reason
+    else:
+        assert "Repeated rows cannot change this." in texts
+        assert ("10 rows from orders have no match in payments" in texts) == (status == "info")
+
+
+def test_max_by_looks_at_the_column_it_orders_by(shop):
+    """The value is from orders, but the unmatched payment could have had the biggest amount."""
+    shop.execute("INSERT INTO payments VALUES (9, 99, 500, 'card')")
+    sql = "SELECT MAX_BY(o.customer_id, p.amount) FROM orders o {} payments p USING (order_id)"
+    r = one(shop, sql.format("JOIN"))
+    assert r.status == "info"
+    assert "1 row from payments has no match in orders" in [f.text for f in r.findings]
+    assert one(shop, sql.format("RIGHT JOIN")).status == "ok"  # order 3 has no amount to be picked by
+
+
+@pytest.mark.parametrize("sql, dialect", [
+    ("SELECT MAX_BY(o.customer_id, o.total, 2) {join}", "duckdb"),  # a repeated row can take both places
+    ("SELECT MIN_BY(o.customer_id, o.total, 2) {join}", "spark"),
+    ("SELECT BIT_AND(o.total) {join}", "duckdb"),
+    ("SELECT BIT_OR(o.total) {join}", "duckdb"),
+])
+def test_picking_totals_it_still_does_not_know(shop, sql, dialect):
+    r = one(shop, sql.format(join="FROM orders o JOIN payments p USING (order_id)"), dialect)
+    assert (r.status, r.findings) == ("unknown", [])
