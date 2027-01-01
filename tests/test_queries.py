@@ -197,6 +197,11 @@ def test_average(shop):
         shop, "SELECT AVG(o.total) FROM orders o LEFT JOIN payments p USING (order_id)"
     )
     assert (r.value, r.once) == (74, 67.5)
+    
+def test_average_with_no_matching_rows(shop):
+    r = one(shop, "SELECT AVG(total) FROM orders WHERE total < 0")
+    assert r.status == "ok"
+    assert r.value is None
 
 
 def test_counts(shop):
@@ -655,7 +660,8 @@ def test_average_and_median_of_dates_are_unknown(shop):
     for sql in queries:
         r = one(shop, sql)
         assert r.status == "unknown", sql
-        assert r.reason
+        fn = "MEDIAN" if "MEDIAN(" in sql else "AVG"
+        assert r.reason == f"Miscount does not know {fn} of a date yet"
 
 
 def test_sum_still_works_when_avg_of_date_is_unknown(shop):
@@ -671,7 +677,7 @@ def test_sum_still_works_when_avg_of_date_is_unknown(shop):
     assert sum_r.once == 200
 
     assert avg_r.status == "unknown"
-    assert avg_r.reason
+    assert avg_r.reason == "Miscount does not know AVG of a date yet"
 
 
 def test_min_max_and_count_of_dates_still_work(shop):
@@ -692,8 +698,8 @@ def test_average_of_date_subtraction_still_works(shop):
         "SELECT AVG(CAST(day AS DATE) - DATE '2026-01-01') FROM orders",
     )
 
-    assert r.status != "unknown"
-    assert isinstance(r.value, (int, float))
+    assert r.status == "ok"
+    assert r.value == 324.5
 
 
 @pytest.mark.parametrize(
