@@ -136,14 +136,14 @@ NOT_TOTALS = (exp.RowNumber, exp.Rank, exp.DenseRank, exp.PercentRank, exp.CumeD
               exp.FirstValue, exp.LastValue, exp.NthValue, exp.Min, exp.Max, exp.AnyValue)
 
 
-def window_totals(node, grouped: bool):
+def window_totals(node, grouped: bool, include_nested=False):
     """Running totals and shares, such as SUM(x) OVER (...)."""
     out = []
     for w in own(node, exp.Window):
         inner = windowed(w)
         if isinstance(inner, NOT_TOTALS) or not isinstance(inner, exp.AggFunc):
             continue
-        if not (grouped and any(aggregates(c) for c in inner.iter_expressions())):  # else the inner one is checked
+        if include_nested or not (grouped and any(aggregates(c) for c in inner.iter_expressions())):
             out.append(w)
     return out
 
@@ -156,7 +156,7 @@ def totals(select) -> list:
     places += [(part, select.args[key]) for key, part in (("having", "HAVING"), ("qualify", ""), ("order", ""))
                if select.args.get(key) is not None]
     for part, node in places:
-        out += [(part, a) for a in aggregates(node)] + [(part, w) for w in window_totals(node, grouped)]
+        out += [(part, a) for a in aggregates(node)] + [(part, w) for w in window_totals(node, grouped, include_nested=rollup_base_keys(select) is not None)]
     return out
 
 
@@ -178,6 +178,29 @@ def has_subtotals(select) -> bool:
     group = select.args.get("group")
     return group is not None and (group.find(exp.Rollup, exp.Cube, exp.GroupingSets) is not None or
                                   any(group.args.get(k) for k in ("rollup", "cube", "grouping_sets")))
+
+
+def rollup_base_keys(select) -> list | None:
+    """The fixed keys of a simple ROLLUP; its coarsest level contains every subtotal."""
+    group = select.args.get("group")
+    if group is None or select.args.get("having") is not None or group.args.get("all"):
+        return None
+    if (group.find(exp.Cube, exp.GroupingSets) is not None or
+            group.args.get("cube") or group.args.get("grouping_sets")):
+        return None
+    inline = [e for e in group.expressions if isinstance(e, exp.Rollup)]
+    suffix = group.args.get("rollup") or []
+    if len(inline) == 1 and not suffix:
+        base = [e for e in group.expressions if e is not inline[0]]
+        rolled = inline[0].expressions
+    elif not inline and len(suffix) == 1 and not suffix[0].expressions:
+        base, rolled = [], group.expressions  # Spark: GROUP BY a, b WITH ROLLUP
+    else:
+        return None
+    if not rolled or any(e.find(exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple) is not None
+                         for e in [*base, *rolled]):
+        return None
+    return base
 
 
 def value_parts(node):

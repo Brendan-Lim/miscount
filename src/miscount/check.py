@@ -10,7 +10,7 @@ from sqlglot import exp
 
 from .load import Problem, quote
 from .trace import (Rid, Scope, Tracer, Unknown, aggregates, flat, group_keys, has_subtotals, join_labels, own,
-                    plain, totals, value_parts)
+                    plain, rollup_base_keys, totals, value_parts)
 
 # repeating a row does not change these
 UNAFFECTED = (exp.Min, exp.Max, exp.AnyValue, exp.LogicalAnd, exp.LogicalOr, exp.ArgMax, exp.ArgMin)
@@ -229,9 +229,14 @@ class Checker:
 
     def aggregate(self, scope: Scope, agg, text: str, by=None, shown_only=True, whole=False) -> Result:
         res = Result(text, scope.label)
-        view = {"by": by, "shown_only": shown_only}
         if has_subtotals(scope.select):
-            return self.unknown(res, "it uses ROLLUP, CUBE or GROUPING SETS")
+            base = rollup_base_keys(scope.select)
+            if base is None:
+                return self.unknown(res, "it uses ROLLUP, CUBE or GROUPING SETS")
+            # A repeat within any subtotal also repeats in the coarsest group.
+            # Do not add the intentionally overlapping rollup levels together.
+            by = base if by is None else by
+        view = {"by": by, "shown_only": shown_only}
         cond, inner = None, agg
         if isinstance(agg, exp.Filter):
             cond, inner = agg.expression.this, agg.this

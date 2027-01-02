@@ -181,7 +181,7 @@ def test_spark_and_hive(shop):
 
 
 @pytest.mark.parametrize("sql", [
-    "SELECT status, SUM(total) FROM orders GROUP BY ROLLUP (status)",
+    "SELECT status, SUM(total) FROM orders GROUP BY CUBE (status)",
     "SELECT BIT_XOR(total) FROM orders",
     "SELECT SUM(i.price * p.amount) FROM orders o JOIN items i USING (order_id) JOIN payments p USING (order_id)",
     "SELECT SUM(s) FROM (SELECT SUM(total) OVER () s FROM orders)",
@@ -451,3 +451,95 @@ def test_max_by_looks_at_the_column_it_orders_by(shop):
 def test_picking_totals_it_still_does_not_know(shop, sql, dialect):
     r = one(shop, sql.format(join="FROM orders o JOIN payments p USING (order_id)"), dialect)
     assert (r.status, r.findings) == ("unknown", [])
+
+
+@pytest.mark.parametrize("group, dialect", [
+    ("ROLLUP (o.status)", "duckdb"),
+    ("o.status WITH ROLLUP", "spark"),
+    ("ROLLUP (p.payment_id)", "duckdb"),
+])
+def test_rollup_joined_totals(shop, group, dialect):
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+    r = one(shop, f"SELECT SUM(o.total) {join} GROUP BY {group}", dialect)
+    assert (r.status, r.value, r.once, amount(r, "twice")) == ("look", 300, 200, 100)
+
+
+def test_rollup_with_fixed_prefix_has_overlapping_groups(shop):
+    sql = "SELECT p.payment_id, o.status, SUM(o.total) FROM orders o JOIN payments p USING (order_id) GROUP BY p.payment_id, ROLLUP (o.status)"
+    r = one(shop, sql)
+    assert (r.status, r.value) == ("look", 300)
+    assert "overlap" in kinds(r)
+    assert "twice" not in kinds(r)
+
+
+@pytest.mark.parametrize("fn, expected", [
+    ("SUM(total)", 270), ("AVG(total)", 67.5), ("COUNT(*)", 4),
+    ("COUNT(DISTINCT customer_id)", 2), ("MIN(total)", None),
+])
+def test_rollup_without_join(shop, fn, expected):
+    r = one(shop, f"SELECT status, {fn} FROM orders GROUP BY ROLLUP (status)")
+    assert r.status == "ok"
+    assert r.value == expected
+
+
+def test_rollup_nested_window_stays_unknown(shop):
+    results = run(shop, "SELECT status, SUM(SUM(total)) OVER () FROM orders GROUP BY ROLLUP (status)").results
+    [outer] = [r for r in results if " OVER " in r.total.upper()]
+    assert outer.status == "unknown"
+    assert outer.reason
+
+
+@pytest.mark.parametrize("group", [
+    "CUBE (status)", "GROUPING SETS ((status), ())",
+    "ROLLUP (status) HAVING SUM(total) > 100",
+])
+def test_rollup_unsupported_grouping_stays_unknown(shop, group):
+    r = one(shop, f"SELECT SUM(total) FROM orders GROUP BY {group}")
+    assert r.status == "unknown"
+    assert r.reason
+
+
+
+def test_rollup_exact_example_shop():
+    shop_dir = Path(__file__).parent.parent / "examples" / "shop"
+    con = connect()
+    for name in ("orders", "payments"):
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_csv('{shop_dir}/{name}.csv')")
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+    for group, dialect in (("ROLLUP (o.status)", "duckdb"),
+                           ("o.status WITH ROLLUP", "spark"),
+                           ("ROLLUP (p.payment_id)", "duckdb")):
+        [r] = check_loaded(con, f"SELECT SUM(o.total) {join} GROUP BY {group}", dialect).results
+        assert (r.status, r.value, amount(r, "twice")) == ("look", 10777, 1634)
+    [r] = check_loaded(con, f"SELECT p.payment_id, o.status, SUM(o.total) {join} GROUP BY p.payment_id, ROLLUP (o.status)").results
+    assert r.status == "look" and "overlap" in kinds(r) and "twice" not in kinds(r)
+    [r] = check_loaded(con, "SELECT status, SUM(total) FROM orders GROUP BY ROLLUP (status)").results
+    assert (r.status, r.value) == ("ok", 9891)
+
+
+@pytest.mark.parametrize("fn", ["AVG(o.total)", "COUNT(*)", "COUNT(DISTINCT o.order_id)", "MIN(o.total)"])
+def test_rollup_joined_non_sum_matches_grand_total(shop, fn):
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+    ordinary = one(shop, f"SELECT {fn} {join}")
+    rolled = one(shop, f"SELECT o.status, {fn} {join} GROUP BY ROLLUP (o.status)")
+    assert (rolled.status, rolled.value, kinds(rolled)) == (ordinary.status, ordinary.value, kinds(ordinary))
+
+
+def test_rollup_left_join_and_null_group_key(shop):
+    r = one(shop, "SELECT o.customer_id, SUM(o.total) FROM orders o LEFT JOIN payments p USING (order_id) GROUP BY ROLLUP (o.customer_id)")
+    assert (r.status, r.value, r.once, amount(r, "twice")) == ("look", 370, 270, 100)
+
+
+def test_rollup_multiple_levels_do_not_add_subtotals(shop):
+    r = one(shop, "SELECT status, customer_id, SUM(total) FROM orders GROUP BY ROLLUP (status, customer_id)")
+    assert (r.status, r.value) == ("ok", 270)
+
+
+def test_rollup_outer_sum_does_not_claim_subtotals_are_independent(shop):
+    results = run(shop, "SELECT SUM(s) FROM (SELECT status, SUM(total) s FROM orders GROUP BY ROLLUP (status)) q").results
+    assert results[-1].status == "unknown"
+
+
+def test_rollup_combination_stays_unknown(shop):
+    r = one(shop, "SELECT SUM(total) FROM orders GROUP BY ROLLUP (status), ROLLUP (customer_id)")
+    assert r.status == "unknown"
