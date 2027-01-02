@@ -451,3 +451,35 @@ def test_max_by_looks_at_the_column_it_orders_by(shop):
 def test_picking_totals_it_still_does_not_know(shop, sql, dialect):
     r = one(shop, sql.format(join="FROM orders o JOIN payments p USING (order_id)"), dialect)
     assert (r.status, r.findings) == ("unknown", [])
+
+
+@pytest.mark.parametrize("sql, dialect", [
+    ("INSERT INTO report SELECT SUM(o.total) {join}", "duckdb"),
+    ("INSERT OVERWRITE TABLE report SELECT SUM(o.total) {join}", "spark"),
+    ("CREATE TABLE report AS SELECT SUM(o.total) {join}", "duckdb"),
+    ("CREATE OR REPLACE VIEW report AS SELECT SUM(o.total) {join}", "duckdb"),
+    ("WITH paid AS (SELECT o.total {join}) INSERT INTO report SELECT SUM(total) FROM paid", "spark"),
+])
+def test_insert_and_create_check_their_select(sql, dialect):
+    shop_dir = Path(__file__).parent.parent / "examples" / "shop"
+    con = connect()
+    for name in ("orders", "payments"):
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_csv('{shop_dir}/{name}.csv')")
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+
+    [r] = check_loaded(con, sql.format(join=join), dialect).results
+    assert (r.status, num(r.value), num(r.once), num(amount(r, "twice"))) == ("look", "10,777", "9,143", "1,634")
+    tables = {row[0] for row in con.execute("SHOW TABLES").fetchall() if not row[0].startswith("__miscount")}
+    assert tables == {"orders", "payments"}  # neither INSERT nor CREATE ran
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO report VALUES (1)",
+    "CREATE TABLE report (x INT)",
+    "DELETE FROM orders",
+    "COPY orders TO 'x.csv'",
+    "DROP TABLE orders",
+])
+def test_statements_without_select_are_still_refused(shop, sql):
+    with pytest.raises(Problem, match="Miscount only reads SELECT queries."):
+        check_loaded(shop, sql)

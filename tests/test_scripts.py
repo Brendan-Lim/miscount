@@ -93,7 +93,7 @@ def test_each_name_means_what_it_meant_on_that_line(shop, sql):
     ("SELECT 1; SELECT 2", "^Expected one query, found 2\\."),
     ("CREATE TABLE a AS SELECT 1 AS x; CREATE TABLE b AS SELECT 1 AS x", "^Expected one query, found 0\\."),
     ("SELECT SUM(total) FROM orders; CREATE TABLE a AS SELECT 1 AS x", "after its query"),
-    ("CREATE TABLE a AS SELECT 1 AS x", "only reads SELECT"),
+    ("CREATE TABLE a (x INT)", "only reads SELECT"),
     # a table that does not hold the rows its SELECT gives, or may not
     ("CREATE TABLE orders AS SELECT * FROM orders WITH NO DATA; SELECT SUM(total) FROM orders", "WITH NO DATA"),
     ("CREATE TABLE IF NOT EXISTS orders AS SELECT 1 AS total; SELECT SUM(total) FROM orders", "IF NOT EXISTS"),
