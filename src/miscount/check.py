@@ -315,6 +315,17 @@ class Checker:
                 values[f"b{i}"] = f"{quote(x.alias)}.rowid"
         f, keys = self.frame(scope, values, **view)
         f = quote(f)
+        if isinstance(inner, (exp.Avg, exp.Median)):
+            value_type = self.one(
+                f"SELECT typeof(min(v0)) FROM {f}"
+            )[0]
+            if value_type and (
+                value_type == "DATE" or value_type.startswith("TIMESTAMP")
+            ):
+                fn = "AVG" if isinstance(inner, exp.Avg) else "MEDIAN"
+                return self.unknown(
+                    res, f"Miscount does not know {fn} of a date yet"
+                )
         if many and len({item.terms for item in items}) == 1 and \
                 not self.one(f"SELECT count(*) FROM {f} WHERE v0 IS NULL AND ({' OR '.join(f'w{i} <> 0' for i in range(len(items)))})")[0]:
             # price + freight, both from the same rows and never blank: one value, one message.

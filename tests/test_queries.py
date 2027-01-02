@@ -451,3 +451,57 @@ def test_max_by_looks_at_the_column_it_orders_by(shop):
 def test_picking_totals_it_still_does_not_know(shop, sql, dialect):
     r = one(shop, sql.format(join="FROM orders o JOIN payments p USING (order_id)"), dialect)
     assert (r.status, r.findings) == ("unknown", [])
+
+
+def test_average_with_no_matching_rows(shop):
+    r = one(shop, "SELECT AVG(total) FROM orders WHERE total < 0")
+    assert r.status == "ok"
+    assert r.value is None
+
+
+def test_average_and_median_of_dates_are_unknown(shop):
+    queries = [
+        "SELECT AVG(CAST(day AS DATE)) FROM orders",
+        "SELECT AVG(CAST(o.day AS DATE)) FROM orders o JOIN payments p ON p.order_id = o.order_id",
+        "SELECT MEDIAN(CAST(o.day AS DATE)) FROM orders o JOIN payments p ON p.order_id = o.order_id",
+        "SELECT AVG(DISTINCT CAST(o.day AS DATE)) FROM orders o JOIN payments p ON p.order_id = o.order_id",
+        "SELECT AVG(CAST(o.day AS TIMESTAMP)) FROM orders o JOIN payments p ON p.order_id = o.order_id",
+    ]
+    for sql in queries:
+        r = one(shop, sql)
+        assert r.status == "unknown", sql
+        fn = "MEDIAN" if "MEDIAN(" in sql else "AVG"
+        assert r.reason == f"Miscount does not know {fn} of a date yet"
+
+
+def test_sum_still_works_when_avg_of_date_is_unknown(shop):
+    join = "FROM orders o JOIN payments p ON p.order_id = o.order_id"
+    results = run(shop, f"SELECT SUM(o.total), AVG(CAST(o.day AS DATE)) {join}").results
+
+    assert len(results) == 2
+    sum_r, avg_r = results
+    assert sum_r.status == "look"
+    assert sum_r.value == 300
+    assert sum_r.once == 200
+    assert avg_r.status == "unknown"
+    assert avg_r.reason == "Miscount does not know AVG of a date yet"
+
+
+def test_min_max_and_count_of_dates_still_work(shop):
+    queries = [
+        "SELECT MIN(CAST(day AS DATE)) FROM orders",
+        "SELECT MAX(CAST(day AS DATE)) FROM orders",
+        "SELECT COUNT(CAST(day AS DATE)) FROM orders",
+    ]
+    for sql in queries:
+        r = one(shop, sql)
+        assert r.status != "unknown", sql
+
+
+def test_average_of_date_subtraction_still_works(shop):
+    r = one(
+        shop,
+        "SELECT AVG(CAST(day AS DATE) - DATE '2026-01-01') FROM orders",
+    )
+    assert r.status == "ok"
+    assert r.value == 324.5
