@@ -376,7 +376,8 @@ class Checker:
         value = node.sql("duckdb")
         names = {f"r{i}": f"{quote(r.alias)}.{quote(r.column)}" for i, r in enumerate(ids)}
         guarded = f"CASE WHEN {cond.sql('duckdb')} THEN {value} END" if cond is not None else value
-        f, _ = self.frame(scope, {**names, "v0": guarded}, **view)
+        kept = f"CASE WHEN {cond.sql('duckdb') if cond is not None else 'true'} THEN 1 END"
+        f, keys = self.frame(scope, {**names, "v0": guarded, "kept": kept}, **view)
         for i, rid in enumerate(ids):
             self.left_out(res, scope, rid, Item(value, (rid,), got, node), quote(f), [f"r{i}"],
                           exp.Avg(this=node), False, cond, "")
@@ -384,7 +385,23 @@ class Checker:
             for x in res.findings:
                 x.kind = "note"
             res.status = "info"
+        if isinstance(inner, exp.ArrayAgg) and distinct_list(inner):
+            self.join_blank(res, scope, ids, quote(f), keys)
         return res
+
+    def join_blank(self, res, scope, ids, f, keys):
+        """ARRAY_AGG keeps a blank, so a row without a match can add one to the list."""
+        unmatched = " OR ".join(f"r{i} IS NULL" for i in range(len(ids)))
+        # a group with a blank from a matched row would have it in the list anyway
+        n = self.one(f"SELECT coalesce(sum(n), 0) FROM (SELECT count(*) n FROM {f} WHERE v0 IS NULL AND kept = 1 "
+                     f"{'GROUP BY ' + ', '.join(keys) if keys else ''} HAVING count(*) = count(*) FILTER ({unmatched}))")[0]
+        if n:
+            labels = " or ".join(dict.fromkeys(
+                scope.label_of(r) for i, r in enumerate(ids)
+                if self.one(f"SELECT count(*) FROM {f} WHERE v0 IS NULL AND kept = 1 AND r{i} IS NULL")[0]))
+            has = "joined row has" if n == 1 else "joined rows have"
+            res.add("note", f"The list has a blank in it: {n:,} {has} no {labels} row")
+            res.status = "info"
 
     @staticmethod
     def unknown(res, reason) -> Result:

@@ -7,7 +7,7 @@ import sqlglot
 from helpers import amount, database, kinds, run, table
 
 from miscount.check import num
-from miscount.load import Problem, connect
+from miscount.load import Problem, connect, load_folder
 from miscount.run import check_loaded
 from miscount.trace import Tracer, totals
 
@@ -483,3 +483,48 @@ def test_insert_and_create_check_their_select(sql, dialect):
 def test_statements_without_select_are_still_refused(shop, sql):
     with pytest.raises(Problem, match="Miscount only reads SELECT queries."):
         check_loaded(shop, sql)
+
+
+EXAMPLE_JOIN = "FROM orders o LEFT JOIN payments p ON p.order_id = o.order_id"
+
+
+@pytest.fixture(scope="module")
+def example_shop():
+    con = connect()
+    load_folder(con, Path(__file__).parent.parent / "examples" / "shop")
+    return con
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT ARRAY_AGG(DISTINCT p.amount) {EXAMPLE_JOIN}",
+    f"SELECT ARRAY_AGG(DISTINCT p.amount ORDER BY p.amount) {EXAMPLE_JOIN}",
+    f"SELECT o.status, ARRAY_AGG(DISTINCT p.amount) {EXAMPLE_JOIN} GROUP BY o.status",
+])
+def test_a_distinct_list_says_when_a_join_adds_a_blank(example_shop, sql):
+    r = one(example_shop, sql)
+    assert r.status == "info"
+    assert [f.text for f in r.findings] == [
+        "Repeated rows cannot change this.",
+        "The list has a blank in it: 10 joined rows have no payments row"]
+
+
+@pytest.mark.parametrize("select, dialect", [
+    ("ARRAY_AGG(DISTINCT p.amount) FILTER (WHERE p.amount IS NOT NULL)", "duckdb"),
+    ("ARRAY_AGG(DISTINCT p.amount) FILTER (WHERE o.status = 'paid')", "duckdb"),
+    ("ARRAY_AGG(DISTINCT COALESCE(p.amount, 0))", "duckdb"),
+    ("ARRAY_AGG(DISTINCT o.status)", "duckdb"),
+    ("COLLECT_SET(p.amount)", "spark"),
+    ("STRING_AGG(DISTINCT p.amount, ', ')", "duckdb"),
+    ("APPROX_COUNT_DISTINCT(p.amount)", "duckdb"),
+    ("MIN(p.amount)", "duckdb"),
+])
+def test_no_blank_from_a_join_in_the_list(example_shop, select, dialect):
+    assert one(example_shop, f"SELECT {select} {EXAMPLE_JOIN}", dialect).status == "ok"
+
+
+def test_a_blank_amount_is_in_the_list_without_the_join():
+    con = database({
+        "orders": table("order_id", (1,), (2,)),
+        "payments": table("order_id amount", (1, None)),
+    })
+    assert one(con, f"SELECT ARRAY_AGG(DISTINCT p.amount) {EXAMPLE_JOIN}").status == "ok"
