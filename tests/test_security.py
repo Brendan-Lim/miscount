@@ -76,7 +76,7 @@ def test_the_lock_cannot_be_opened(sql, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("sql", [
     "COPY t TO 'x.csv'", "SELECT SUM(v) FROM t; COPY t TO 'x.csv'", "ATTACH 'x.db'", "INSTALL httpfs",
-    "PRAGMA version", "INSERT INTO t VALUES (1, 1) RETURNING v", "DROP TABLE t", "CREATE TABLE x AS SELECT 1"])
+    "PRAGMA version", "INSERT INTO t VALUES (1, 1) RETURNING v", "DROP TABLE t"])
 def test_only_a_select_is_run(sql, tmp_path, capsys):
     assert run(folder(tmp_path), sql) == 2
     assert capsys.readouterr().out == ""

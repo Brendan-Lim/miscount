@@ -30,6 +30,15 @@ def parse(sql: str, dialect: str):
         raise Problem(f"Could not read the SQL: {str(e).splitlines()[0]}") from e
     except (AttributeError, TypeError, KeyError, IndexError) as e:  # sqlglot trips over some odd functions
         raise Problem(f"Could not translate the SQL from {dialect}.") from e
+    if isinstance(tree, (exp.Insert, exp.Create)):
+        with_ = tree.args.get("with_")
+        tree = tree.expression
+        if with_ is not None and isinstance(tree, (exp.Query, exp.Subquery)):
+            inner = tree.args.get("with_")
+            if inner is not None:
+                with_ = exp.With(expressions=with_.expressions + inner.expressions,
+                                 recursive=with_.args.get("recursive") or inner.args.get("recursive"))
+            tree.set("with_", with_)
     if not isinstance(tree, (exp.Query, exp.Subquery)):
         raise Problem("Miscount only reads SELECT queries.")
     return tree
